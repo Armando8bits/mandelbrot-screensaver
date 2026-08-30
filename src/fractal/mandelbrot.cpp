@@ -1,8 +1,11 @@
 #include "mandelbrot.hpp"
 #include "palette.hpp"
+#include "../errorlog.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -19,6 +22,16 @@ namespace
     struct PartialStats
     {
         size_t interestingCount = 0;
+
+        // Una excepción lanzada dentro de un hilo (ver runGeneration)
+        // no puede cruzar de vuelta al hilo que lo creó: si escapa
+        // sin capturarse ahí mismo, std::terminate mata TODO el
+        // proceso al instante, sin que ningún try/catch externo
+        // pueda evitarlo. Se captura localmente y se guarda acá para
+        // que generateMandelbrot la vuelva a lanzar ya en un
+        // contexto síncrono, donde sí se puede atrapar normalmente.
+        bool failed = false;
+        std::string errorMessage;
     };
 
     // Por debajo de esta escala, un double normal ya no distingue
@@ -324,16 +337,34 @@ namespace
                 ? config.height
                 : rowStart + rowsPerThread;
 
+            // Envuelta en try/catch: una excepción que escape de
+            // generateRows acá adentro terminaría todo el proceso
+            // vía std::terminate antes de que runGeneration pueda
+            // hacer nada (las excepciones no cruzan el límite de un
+            // std::thread). Se captura y se guarda en partials[i]
+            // para relanzarla ya en el hilo que llamó a
+            // generateMandelbrot, donde sí se puede atrapar.
             workers.emplace_back(
-                generateRows<Coord>,
-                std::cref(config),
-                std::cref(centerX),
-                std::cref(centerY),
-                rowStart,
-                rowEnd,
-                std::ref(pixels),
-                std::ref(partials[i]),
-                cancelFlag
+                [&config, &centerX, &centerY, rowStart, rowEnd, &pixels, &partials, i, cancelFlag]()
+                {
+                    try
+                    {
+                        generateRows<Coord>(
+                            config, centerX, centerY, rowStart, rowEnd,
+                            pixels, partials[i], cancelFlag
+                        );
+                    }
+                    catch (const std::exception& e)
+                    {
+                        partials[i].failed = true;
+                        partials[i].errorMessage = e.what();
+                    }
+                    catch (...)
+                    {
+                        partials[i].failed = true;
+                        partials[i].errorMessage = "excepción desconocida";
+                    }
+                }
             );
 
             rowStart = rowEnd;
@@ -384,6 +415,19 @@ MandelbrotResult generateMandelbrot(
             config, approx(config.centerX), approx(config.centerY),
             threadCount, pixels, partials, cancelFlag
         );
+    }
+
+    // Ver el comentario de PartialStats::failed: recién acá, de
+    // vuelta en un contexto síncrono (ya se hizo join de todos los
+    // hilos), es seguro relanzar lo que haya fallado adentro.
+    for (const auto& partial : partials)
+    {
+        if (partial.failed)
+        {
+            throw std::runtime_error(
+                "generateRows falló en un hilo: " + partial.errorMessage
+            );
+        }
     }
 
     size_t totalInteresting = 0;

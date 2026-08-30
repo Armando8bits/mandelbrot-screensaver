@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <exception>
 #include <iostream>
 #include <mutex>
 #include <random>
@@ -14,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "errorlog.hpp"
 #include "fractal/mandelbrot.hpp"
 #include "renderer/renderer.hpp"
 
@@ -403,20 +405,29 @@ namespace
                     hasPendingConfig_ = false;
                 }
 
-                const double start = glfwGetTime();
-                MandelbrotResult result = generateMandelbrot(config, &stopRequested_);
-                const double elapsed = glfwGetTime() - start;
-
-                if (stopRequested_.load(std::memory_order_relaxed))
+                // Una excepción que escapara de run() (el propio
+                // punto de entrada del hilo) terminaría todo el
+                // proceso vía std::terminate sin ningún log visible
+                // — exactamente el cierre sin explicación reportado.
+                // Se atrapa acá, se deja constancia, y se descarta
+                // este fotograma en vez de morir: el screensaver
+                // sigue mostrando el último resultado válido y
+                // reintenta con la siguiente configuración.
+                try
                 {
-                    // Se pidió salir a mitad de este cálculo: el
-                    // resultado quedó incompleto (cortado por
-                    // cancelFlag), así que se descarta en vez de
-                    // publicarlo.
-                    return;
-                }
+                    const double start = glfwGetTime();
+                    MandelbrotResult result = generateMandelbrot(config, &stopRequested_);
+                    const double elapsed = glfwGetTime() - start;
 
-                {
+                    if (stopRequested_.load(std::memory_order_relaxed))
+                    {
+                        // Se pidió salir a mitad de este cálculo: el
+                        // resultado quedó incompleto (cortado por
+                        // cancelFlag), así que se descarta en vez de
+                        // publicarlo.
+                        return;
+                    }
+
                     std::lock_guard<std::mutex> lock(resultMutex_);
 
                     latestFrame_ = FractalFrame
@@ -428,6 +439,14 @@ namespace
                     };
 
                     hasResult_ = true;
+                }
+                catch (const std::exception& e)
+                {
+                    logError(std::string("FractalWorker: ") + e.what());
+                }
+                catch (...)
+                {
+                    logError("FractalWorker: excepción desconocida");
                 }
             }
         }
@@ -461,6 +480,8 @@ namespace
             return;
         }
 
+        logError("Salida solicitada: tecla presionada.");
+
         auto* state = static_cast<AppState*>(glfwGetWindowUserPointer(window));
         state->exitRequested = true;
     }
@@ -471,6 +492,8 @@ namespace
         {
             return;
         }
+
+        logError("Salida solicitada: clic de mouse.");
 
         auto* state = static_cast<AppState*>(glfwGetWindowUserPointer(window));
         state->exitRequested = true;
@@ -489,6 +512,12 @@ namespace
             state->lastMouseX = x;
             state->lastMouseY = y;
             state->mousePositionKnown = true;
+
+            logError(
+                "onCursorPos: primera posición registrada ("
+                + std::to_string(x) + ", " + std::to_string(y) + ")."
+            );
+
             return;
         }
 
@@ -496,9 +525,21 @@ namespace
 
         const double dx = x - state->lastMouseX;
         const double dy = y - state->lastMouseY;
+        const double distance = std::sqrt(dx * dx + dy * dy);
 
-        if (std::sqrt(dx * dx + dy * dy) > MOVEMENT_THRESHOLD)
+        state->lastMouseX = x;
+        state->lastMouseY = y;
+
+        if (distance > MOVEMENT_THRESHOLD)
         {
+            logError(
+                "Salida solicitada: movimiento de mouse de "
+                + std::to_string(distance) + "px (de ("
+                + std::to_string(state->lastMouseX - dx) + ", "
+                + std::to_string(state->lastMouseY - dy) + ") a ("
+                + std::to_string(x) + ", " + std::to_string(y) + "))."
+            );
+
             state->exitRequested = true;
         }
     }
@@ -506,6 +547,8 @@ namespace
 
 int main(int argc, char** argv)
 {
+    logError("--- Arrancando FractalScreensaver ---");
+
     // --------------------------------------------------------
     // Argumentos al estilo de los screensavers de Windows.
     //
@@ -623,7 +666,19 @@ int main(int argc, char** argv)
 
     // --------------------------------------------------------
     // Fractal y renderer
+    //
+    // Todo lo que sigue queda envuelto en un try/catch: sin esto,
+    // cualquier excepción no prevista (por ejemplo, un shader que
+    // no compila en cierto driver, o algo escapando del hilo de
+    // fondo pese a su propio try/catch) terminaba el proceso sin
+    // ningún mensaje visible, ya que el screensaver corre sin
+    // consola. Con esto, en el peor caso queda registrado en
+    // fractal_screensaver_error.log en vez de desaparecer sin
+    // explicación.
     // --------------------------------------------------------
+
+    try
+    {
 
     Renderer renderer(framebufferWidth, framebufferHeight);
 
@@ -905,6 +960,12 @@ int main(int argc, char** argv)
         glfwSwapBuffers(window);
     }
 
+    logError(
+        std::string("Bucle principal terminado. glfwWindowShouldClose=")
+        + (glfwWindowShouldClose(window) ? "true" : "false")
+        + ", exitRequested=" + (state.exitRequested ? "true" : "false")
+    );
+
     // --------------------------------------------------------
     // Liberar recursos
     //
@@ -914,6 +975,16 @@ int main(int argc, char** argv)
     // --------------------------------------------------------
 
     worker.stop();
+
+    }
+    catch (const std::exception& e)
+    {
+        logError(std::string("Fatal: ") + e.what());
+    }
+    catch (...)
+    {
+        logError("Fatal: excepción desconocida");
+    }
 
     glfwDestroyWindow(window);
     glfwTerminate();

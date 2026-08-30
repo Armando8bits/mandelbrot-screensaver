@@ -100,13 +100,24 @@ namespace
     // parte de START_SCALE mostrando el conjunto completo: ahí
     // el borde ocupa una fracción mínima de la pantalla, así que
     // interestingFraction cae por debajo del umbral casi siempre
-    // aunque no haya nada realmente aburrido todavía. Sin este
-    // margen, ese instante inicial podía agotar
-    // BORING_TIME_LIMIT_SECONDS antes de que el zoom llegara a
-    // revelar estructura, disparando otro salto de objetivo casi
-    // de inmediato. Mientras scale no haya bajado de esta
-    // fracción de START_SCALE, boringSeconds no se acumula.
+    // aunque no haya nada realmente aburrido todavía. Mientras
+    // scale no haya bajado de esta fracción de START_SCALE,
+    // boringSeconds no se acumula.
     constexpr double BOREDOM_GRACE_SCALE_FRACTION = 0.5;
+
+    // El margen anterior por sí solo ya no alcanza desde que
+    // BORING_TIME_LIMIT_SECONDS bajó a 0.1s: scale cruza la mitad
+    // de START_SCALE en menos de un segundo, y muchos objetivos
+    // siguen sin mostrar suficiente borde tan poco tiempo después
+    // del salto — el resultado era un bucle de reinicios
+    // constantes que nunca llegaba a zoom real (se veía como que
+    // el zoom quedaba "trabado" siempre en la vista panorámica).
+    // Este segundo margen, en tiempo real desde que arrancó el
+    // objetivo, le da a la vista panorámica un mínimo de tiempo
+    // para revelar estructura antes de que el detector de
+    // aburrimiento pueda actuar — independiente de qué tan rápido
+    // avance scale.
+    constexpr double BOREDOM_GRACE_MIN_SECONDS = 3.0;
 
     // Mientras la zona esté aburrida, el zoom se acelera (mismo
     // punto fijo, solo se atraviesa más rápido) para llegar antes
@@ -765,6 +776,7 @@ int main(int argc, char** argv)
     double renderScale = 1.0;
     double boringSeconds = 0.0;
     double zoomBoost = 1.0;
+    double targetElapsedSeconds = 0.0;
 
     bool transitionActive = false;
     double transitionElapsed = 0.0;
@@ -819,6 +831,8 @@ int main(int argc, char** argv)
             transitionElapsed += dt;
         }
 
+        targetElapsedSeconds += dt;
+
         // --------------------------------------------
         // Animación del zoom (independiente de los FPS)
         //
@@ -861,6 +875,7 @@ int main(int argc, char** argv)
             // profundo del objetivo anterior contra el START_SCALE
             // recién reiniciado (ver zoomFactor más abajo).
             lastFrameScale = scale;
+            targetElapsedSeconds = 0.0;
         }
 
         // Eslabón activo de la cadena: el más profundo cuyo
@@ -970,7 +985,8 @@ int main(int argc, char** argv)
         // hilo de fondo en los momentos más caros, pero sigue
         // siendo una señal real, solo un poco demorada.
         const bool pastBoredomGrace =
-            scale < START_SCALE * BOREDOM_GRACE_SCALE_FRACTION;
+            scale < START_SCALE * BOREDOM_GRACE_SCALE_FRACTION &&
+            targetElapsedSeconds > BOREDOM_GRACE_MIN_SECONDS;
 
         if (pastBoredomGrace && lastInterestingFraction < INTERESTING_THRESHOLD)
         {

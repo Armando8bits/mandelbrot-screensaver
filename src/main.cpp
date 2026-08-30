@@ -5,7 +5,6 @@
 #include <array>
 #include <cmath>
 #include <iostream>
-#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -59,7 +58,19 @@ namespace
     // --------------------------------------------------------
 
     constexpr double INTERESTING_THRESHOLD = 0.05;
-    constexpr double BORING_TIME_LIMIT_SECONDS = 3.0;
+    constexpr double BORING_TIME_LIMIT_SECONDS = 0.1;
+
+    // Justo después de saltar a un objetivo nuevo, la cámara
+    // parte de START_SCALE mostrando el conjunto completo: ahí
+    // el borde ocupa una fracción mínima de la pantalla, así que
+    // interestingFraction cae por debajo del umbral casi siempre
+    // aunque no haya nada realmente aburrido todavía. Sin este
+    // margen, ese instante inicial podía agotar
+    // BORING_TIME_LIMIT_SECONDS antes de que el zoom llegara a
+    // revelar estructura, disparando otro salto de objetivo casi
+    // de inmediato. Mientras scale no haya bajado de esta
+    // fracción de START_SCALE, boringSeconds no se acumula.
+    constexpr double BOREDOM_GRACE_SCALE_FRACTION = 0.5;
 
     // Mientras la zona esté aburrida, el zoom se acelera (mismo
     // punto fijo, solo se atraviesa más rápido) para llegar antes
@@ -431,10 +442,37 @@ int main(int argc, char** argv)
     // baraja al arrancar y cada vez que se completa una vuelta
     // completa, para que la secuencia no sea siempre la misma
     // ni se sienta repetitiva en una ejecución larga.
+    //
+    // Los objetivos con cadena de waypoints profunda sostienen
+    // muchos más segundos reales de zoom que los panorámicos
+    // (minScale = 0.1, agotados en pocos segundos) antes de
+    // saltar al siguiente. Si todos entran una sola vez por
+    // vuelta, la mayoría de las veces el "zoom eterno" dura
+    // apenas unos segundos. Para que se sienta como un
+    // acercamiento largo la mayor parte del tiempo, cada
+    // objetivo se repite en el orden de visita proporcionalmente
+    // a los "octavos" de zoom que aguanta (log2 del rango entre
+    // START_SCALE y su umbral final); los panorámicos se siguen
+    // visitando, solo que con menos frecuencia.
     std::mt19937 rng(std::random_device{}());
 
-    std::array<size_t, TARGETS.size()> visitOrder{};
-    std::iota(visitOrder.begin(), visitOrder.end(), size_t{0});
+    std::vector<size_t> visitOrder;
+
+    for (size_t i = 0; i < TARGETS.size(); ++i)
+    {
+        const double octaves = std::log2(
+            START_SCALE / TARGETS[i].chain[WAYPOINT_CHAIN_LENGTH - 1].threshold
+        );
+
+        const int weight = std::clamp(
+            static_cast<int>(std::round(octaves / 5.0)),
+            1,
+            8
+        );
+
+        visitOrder.insert(visitOrder.end(), static_cast<size_t>(weight), i);
+    }
+
     std::shuffle(visitOrder.begin(), visitOrder.end(), rng);
 
     size_t visitPosition = 0;
@@ -587,7 +625,12 @@ int main(int argc, char** argv)
             renderScale = std::min(1.0, renderScale * 1.03);
         }
 
-        if (result.interestingFraction < INTERESTING_THRESHOLD)
+        // Ver BOREDOM_GRACE_SCALE_FRACTION: no contamos como
+        // aburrida la vista panorámica inicial de cada objetivo.
+        const bool pastBoredomGrace =
+            scale < START_SCALE * BOREDOM_GRACE_SCALE_FRACTION;
+
+        if (pastBoredomGrace && result.interestingFraction < INTERESTING_THRESHOLD)
         {
             boringSeconds += dt;
         }

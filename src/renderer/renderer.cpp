@@ -44,10 +44,14 @@ namespace
         out vec4 fragColor;
 
         uniform sampler2D uFractalTexture;
+        uniform sampler2D uPreviousTexture;
+        uniform float uBlend;
 
         void main()
         {
-            fragColor = texture(uFractalTexture, vTexCoord);
+            vec4 current = texture(uFractalTexture, vTexCoord);
+            vec4 previous = texture(uPreviousTexture, vTexCoord);
+            fragColor = mix(previous, current, uBlend);
         }
     )GLSL";
 }
@@ -56,18 +60,27 @@ namespace
 Renderer::Renderer(int width, int height)
     : textureWidth_(width),
       textureHeight_(height),
+      previousWidth_(width),
+      previousHeight_(height),
       texture_(0),
+      previousTexture_(0),
       vao_(0),
       vbo_(0),
       shaderProgram_(0),
-      textureUniformLocation_(-1)
+      textureUniformLocation_(-1),
+      previousTextureUniformLocation_(-1),
+      blendUniformLocation_(-1)
 {
     // --------------------------------------------------------
-    // Crear textura OpenGL
+    // Crear texturas OpenGL
+    //
+    // texture_ es la textura "actual", reemplazada cada
+    // fotograma por updateTexture(). previousTexture_ solo se
+    // actualiza en beginTransition(), cuando congela una copia
+    // de texture_ justo antes de que esta cambie de objetivo:
+    // es lo que permite disolver (crossfade) entre la vista
+    // anterior y la nueva en vez de saltar de una a otra.
     // --------------------------------------------------------
-
-    glGenTextures(1, &texture_);
-    glBindTexture(GL_TEXTURE_2D, texture_);
 
     // El buffer de píxeles es RGB empaquetado (3 bytes/píxel, sin
     // relleno de fila). El alineamiento por defecto de OpenGL es
@@ -76,42 +89,48 @@ Renderer::Renderer(int width, int height)
     // produciendo un cizallamiento (shear) diagonal en la imagen.
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
-    glTexParameteri(
-        GL_TEXTURE_2D,
-        GL_TEXTURE_MIN_FILTER,
-        GL_LINEAR
-    );
+    for (unsigned int* tex : { &texture_, &previousTexture_ })
+    {
+        glGenTextures(1, tex);
+        glBindTexture(GL_TEXTURE_2D, *tex);
 
-    glTexParameteri(
-        GL_TEXTURE_2D,
-        GL_TEXTURE_MAG_FILTER,
-        GL_LINEAR
-    );
+        glTexParameteri(
+            GL_TEXTURE_2D,
+            GL_TEXTURE_MIN_FILTER,
+            GL_LINEAR
+        );
 
-    glTexParameteri(
-        GL_TEXTURE_2D,
-        GL_TEXTURE_WRAP_S,
-        GL_CLAMP_TO_EDGE
-    );
+        glTexParameteri(
+            GL_TEXTURE_2D,
+            GL_TEXTURE_MAG_FILTER,
+            GL_LINEAR
+        );
 
-    glTexParameteri(
-        GL_TEXTURE_2D,
-        GL_TEXTURE_WRAP_T,
-        GL_CLAMP_TO_EDGE
-    );
+        glTexParameteri(
+            GL_TEXTURE_2D,
+            GL_TEXTURE_WRAP_S,
+            GL_CLAMP_TO_EDGE
+        );
 
-    // Reservamos espacio para la textura.
-    glTexImage2D(
-        GL_TEXTURE_2D,
-        0,
-        GL_RGB8,
-        textureWidth_,
-        textureHeight_,
-        0,
-        GL_RGB,
-        GL_UNSIGNED_BYTE,
-        nullptr
-    );
+        glTexParameteri(
+            GL_TEXTURE_2D,
+            GL_TEXTURE_WRAP_T,
+            GL_CLAMP_TO_EDGE
+        );
+
+        // Reservamos espacio para la textura.
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGB8,
+            width,
+            height,
+            0,
+            GL_RGB,
+            GL_UNSIGNED_BYTE,
+            nullptr
+        );
+    }
 
     glBindTexture(GL_TEXTURE_2D, 0);
 
@@ -213,6 +232,16 @@ Renderer::Renderer(int width, int height)
         shaderProgram_,
         "uFractalTexture"
     );
+
+    previousTextureUniformLocation_ = glGetUniformLocation(
+        shaderProgram_,
+        "uPreviousTexture"
+    );
+
+    blendUniformLocation_ = glGetUniformLocation(
+        shaderProgram_,
+        "uBlend"
+    );
 }
 
 
@@ -231,6 +260,11 @@ Renderer::~Renderer()
     if (texture_ != 0)
     {
         glDeleteTextures(1, &texture_);
+    }
+
+    if (previousTexture_ != 0)
+    {
+        glDeleteTextures(1, &previousTexture_);
     }
 
     if (shaderProgram_ != 0)
@@ -357,7 +391,68 @@ void Renderer::updateTexture(
 }
 
 
-void Renderer::render()
+void Renderer::beginTransition()
+{
+    // previousTexture_ debe tener el mismo tamaño que texture_
+    // para que el blit sea una copia directa sin reescalado.
+    if (previousWidth_ != textureWidth_ || previousHeight_ != textureHeight_)
+    {
+        glBindTexture(GL_TEXTURE_2D, previousTexture_);
+
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGB8,
+            textureWidth_,
+            textureHeight_,
+            0,
+            GL_RGB,
+            GL_UNSIGNED_BYTE,
+            nullptr
+        );
+
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        previousWidth_ = textureWidth_;
+        previousHeight_ = textureHeight_;
+    }
+
+    // Copiamos texture_ -> previousTexture_ por la GPU (framebuffer
+    // blit, disponible desde GL 3.0 core) en vez de leer los
+    // píxeles a CPU y volver a subirlos: es la misma operación,
+    // sin el costo de un roundtrip por el bus.
+    unsigned int readFbo = 0;
+    unsigned int drawFbo = 0;
+
+    glGenFramebuffers(1, &readFbo);
+    glGenFramebuffers(1, &drawFbo);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
+    glFramebufferTexture2D(
+        GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture_, 0
+    );
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFbo);
+    glFramebufferTexture2D(
+        GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, previousTexture_, 0
+    );
+
+    glBlitFramebuffer(
+        0, 0, textureWidth_, textureHeight_,
+        0, 0, previousWidth_, previousHeight_,
+        GL_COLOR_BUFFER_BIT,
+        GL_NEAREST
+    );
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+
+    glDeleteFramebuffers(1, &readFbo);
+    glDeleteFramebuffers(1, &drawFbo);
+}
+
+
+void Renderer::render(float blend)
 {
     // --------------------------------------------------------
     // Limpiar pantalla
@@ -374,7 +469,12 @@ void Renderer::render()
 
 
     // --------------------------------------------------------
-    // Activar shader y textura
+    // Activar shader y texturas
+    //
+    // blend < 1.0 mezcla con previousTexture_ (ver beginTransition):
+    // así el salto de objetivo se disuelve en vez de saltar de
+    // golpe. En el caso normal (blend = 1.0) previousTexture_ no
+    // aporta nada a la mezcla.
     // --------------------------------------------------------
 
     glUseProgram(shaderProgram_);
@@ -382,6 +482,12 @@ void Renderer::render()
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texture_);
     glUniform1i(textureUniformLocation_, 0);
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, previousTexture_);
+    glUniform1i(previousTextureUniformLocation_, 1);
+
+    glUniform1f(blendUniformLocation_, blend);
 
 
     // --------------------------------------------------------
@@ -403,6 +509,11 @@ void Renderer::render()
     // Limpiar
     // --------------------------------------------------------
 
+    glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, 0);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
     glUseProgram(0);
 }

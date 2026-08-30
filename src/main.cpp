@@ -93,6 +93,21 @@ namespace
 
     constexpr int WAYPOINT_CHAIN_LENGTH = 12;
 
+    // --------------------------------------------------------
+    // Transición visual entre objetivos
+    //
+    // Cuando el zoom llega al límite de un objetivo (o la zona
+    // resulta aburrida) la cámara vuelve a START_SCALE de un
+    // fotograma a otro: sin nada más, ese salto se ve como un
+    // "zoom out" instantáneo que rompe la sensación de zoom
+    // eterno. En vez de ocultar el salto, lo disolvemos: se
+    // congela la última imagen (Renderer::beginTransition) y se
+    // hace un crossfade hacia la nueva vista panorámica durante
+    // TRANSITION_DURATION_SECONDS.
+    // --------------------------------------------------------
+
+    constexpr double TRANSITION_DURATION_SECONDS = 0.6;
+
     struct Waypoint
     {
         // En double-double: por debajo de ~1e-13 de escala, un
@@ -430,6 +445,9 @@ int main(int argc, char** argv)
     double boringSeconds = 0.0;
     double zoomBoost = 1.0;
 
+    bool transitionActive = false;
+    double transitionElapsed = 0.0;
+
     // --------------------------------------------------------
     // Loop principal
     // --------------------------------------------------------
@@ -441,6 +459,11 @@ int main(int argc, char** argv)
         const double now = glfwGetTime();
         const double dt = now - lastTime;
         lastTime = now;
+
+        if (transitionActive)
+        {
+            transitionElapsed += dt;
+        }
 
         // --------------------------------------------
         // Animación del zoom (independiente de los FPS)
@@ -459,6 +482,14 @@ int main(int argc, char** argv)
 
         if (scale < targetMinScale || boringSeconds > BORING_TIME_LIMIT_SECONDS)
         {
+            // Congela la vista actual antes de reemplazarla, para
+            // que el salto a START_SCALE se disuelva en vez de
+            // saltar de golpe (ver "Transición visual entre
+            // objetivos" más arriba).
+            renderer.beginTransition();
+            transitionActive = true;
+            transitionElapsed = 0.0;
+
             ++visitPosition;
 
             if (visitPosition >= visitOrder.size())
@@ -581,7 +612,17 @@ int main(int argc, char** argv)
         zoomBoost += (zoomBoostTarget - zoomBoost) * boostBlend;
 
         renderer.updateTexture(renderWidth, renderHeight, result.pixels);
-        renderer.render();
+
+        if (transitionActive && transitionElapsed >= TRANSITION_DURATION_SECONDS)
+        {
+            transitionActive = false;
+        }
+
+        const float transitionBlend = transitionActive
+            ? static_cast<float>(transitionElapsed / TRANSITION_DURATION_SECONDS)
+            : 1.0f;
+
+        renderer.render(transitionBlend);
 
         glfwSwapBuffers(window);
     }

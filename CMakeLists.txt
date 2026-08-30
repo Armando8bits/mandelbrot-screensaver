@@ -78,6 +78,7 @@ add_executable(
 
     src/fractal/mandelbrot.cpp
     src/fractal/mandelbrot.hpp
+    src/fractal/palette.hpp
 
     src/renderer/renderer.cpp
     src/renderer/renderer.hpp

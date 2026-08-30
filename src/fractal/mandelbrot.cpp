@@ -1,4 +1,5 @@
 #include "mandelbrot.hpp"
+#include "palette.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -127,31 +128,25 @@ namespace
         return EscapeResult{iteration, toDouble(zx), toDouble(zy)};
     }
 
+    bool isInterior(const EscapeResult& escape, int maxIterations)
+    {
+        return escape.iteration >= maxIterations;
+    }
+
     // "Escape suavizado" clásico: en vez del conteo entero de
     // iteraciones, usa cuánto se pasó del radio de escape para
     // eliminar el bandeado y revelar el detalle fino del borde.
-    // t = 1.0 para puntos interiores (nunca escapan): los
-    // factores (1 - t) de la paleta los dejan en negro.
-    double escapeToT(const EscapeResult& escape, int maxIterations)
+    // Solo tiene sentido para puntos que sí escapan (ver
+    // isInterior); llamarla sobre un punto interior haría log(0).
+    double computeSmoothIterations(const EscapeResult& escape)
     {
-        if (escape.iteration >= maxIterations)
-        {
-            return 1.0;
-        }
-
         const double logZn =
             std::log(escape.zx * escape.zx + escape.zy * escape.zy) / 2.0;
 
         const double nu =
             std::log(logZn / std::log(2.0)) / std::log(2.0);
 
-        const double smoothIteration = escape.iteration + 1.0 - nu;
-
-        return std::clamp(
-            smoothIteration / maxIterations,
-            0.0,
-            1.0
-        );
+        return escape.iteration + 1.0 - nu;
     }
 
     template <typename Coord>
@@ -196,6 +191,7 @@ namespace
                     xMin + xRange * (static_cast<double>(px) / width);
 
                 const EscapeResult centerEscape = computeEscape(x, y, config.maxIterations);
+                const bool centerInterior = isInterior(centerEscape, config.maxIterations);
 
                 // "Interesante" = escapó, pero no casi
                 // instantáneamente: son los píxeles que
@@ -209,51 +205,52 @@ namespace
                 // de los píxeles) una sola muestra ya es
                 // estable y no hace falta más esfuerzo.
                 const bool isNearBoundary =
-                    centerEscape.iteration >= 4 &&
-                    centerEscape.iteration < config.maxIterations;
+                    centerEscape.iteration >= 4 && !centerInterior;
 
-                double t = escapeToT(centerEscape, config.maxIterations);
+                uint8_t r = 0;
+                uint8_t g = 0;
+                uint8_t b = 0;
 
-                if (isNearBoundary)
+                // Si centerInterior, el píxel queda en negro
+                // sólido (r,g,b ya inicializados en 0): es el
+                // único caso sin ambigüedad de "esto es del
+                // conjunto". Todo lo demás pasa por la paleta.
+                if (!centerInterior)
                 {
-                    static constexpr double OFFSETS[3][2] =
-                    {
-                        {0.5, 0.0},
-                        {0.0, 0.5},
-                        {0.5, 0.5}
-                    };
+                    double smoothSum = computeSmoothIterations(centerEscape);
 
-                    for (const auto& offset : OFFSETS)
+                    if (isNearBoundary)
                     {
-                        const EscapeResult sample = computeEscape(
-                            x + dx * offset[0],
-                            y + dy * offset[1],
-                            config.maxIterations
-                        );
+                        static constexpr double OFFSETS[3][2] =
+                        {
+                            {0.5, 0.0},
+                            {0.0, 0.5},
+                            {0.5, 0.5}
+                        };
 
-                        t += escapeToT(sample, config.maxIterations);
+                        for (const auto& offset : OFFSETS)
+                        {
+                            const EscapeResult sample = computeEscape(
+                                x + dx * offset[0],
+                                y + dy * offset[1],
+                                config.maxIterations
+                            );
+
+                            smoothSum += isInterior(sample, config.maxIterations)
+                                ? static_cast<double>(config.maxIterations)
+                                : computeSmoothIterations(sample);
+                        }
+
+                        smoothSum *= 0.25;
+
+                        ++localInterestingCount;
                     }
 
-                    t *= 0.25;
-
-                    ++localInterestingCount;
+                    const PaletteColor color = resolveEscapeColor(smoothSum);
+                    r = color.r;
+                    g = color.g;
+                    b = color.b;
                 }
-
-                const uint8_t r = static_cast<uint8_t>(
-                    9.0 * (1.0 - t) * t * t * t * 255
-                );
-
-                const uint8_t g = static_cast<uint8_t>(
-                    15.0 * (1.0 - t) *
-                    (1.0 - t) * t * t * 255
-                );
-
-                const uint8_t b = static_cast<uint8_t>(
-                    8.5 * (1.0 - t) *
-                    (1.0 - t) *
-                    (1.0 - t) *
-                    t * 255
-                );
 
                 const int index = (py * width + px) * 3;
 

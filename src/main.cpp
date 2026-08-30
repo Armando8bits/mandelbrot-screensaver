@@ -57,7 +57,23 @@ namespace
     // --------------------------------------------------------
 
     constexpr double TARGET_FRAME_SECONDS = 1.0 / 30.0;
-    constexpr double MIN_RENDER_SCALE = 0.2;
+
+    // En zoom profundo (maxIterations alto + aritmética
+    // double-double) el piso de resolución es lo único que evita
+    // que un fotograma tarde varios segundos en calcularse — y
+    // mientras eso pasa, el bucle principal no vuelve a llamar
+    // glfwPollEvents(), así que ni el mouse para cerrar el
+    // screensaver reacciona a tiempo. Un piso bajo (imagen borrosa
+    // por un instante) es preferible a que la máquina entera
+    // parezca trabada.
+    constexpr double MIN_RENDER_SCALE = 0.08;
+
+    // Por debajo de este renderScale, el sistema ya está exigido
+    // al máximo por rendimiento: ahí se desactiva el supersampleo
+    // de los bordes (ver allowSupersampling en mandelbrot.hpp)
+    // como medida adicional, antes que confiar solo en bajar la
+    // resolución.
+    constexpr double SUPERSAMPLING_MIN_RENDER_SCALE = 0.5;
 
     // --------------------------------------------------------
     // Detección de zonas planas
@@ -601,6 +617,9 @@ int main(int argc, char** argv)
         // Calcular fractal y dibujar
         // --------------------------------------------
 
+        const bool allowSupersampling =
+            renderScale > SUPERSAMPLING_MIN_RENDER_SCALE;
+
         const MandelbrotConfig config
         {
             renderWidth,
@@ -608,7 +627,8 @@ int main(int argc, char** argv)
             centerX,
             centerY,
             scale,
-            maxIterations
+            maxIterations,
+            allowSupersampling
         };
 
         const double computeStart = glfwGetTime();

@@ -221,27 +221,39 @@ namespace
 
                     if (isNearBoundary)
                     {
-                        static constexpr double OFFSETS[3][2] =
+                        // El supersampleo es el gasto que primero se
+                        // sacrifica bajo presión de rendimiento (ver
+                        // allowSupersampling en mandelbrot.hpp): estos
+                        // píxeles ya son los más caros de calcular
+                        // (maxIterations alto, posiblemente double-double),
+                        // y pagar 4x ese costo justo cuando el
+                        // presupuesto ya está exigido es lo que puede
+                        // hacer que un solo fotograma tarde varios
+                        // segundos.
+                        if (config.allowSupersampling)
                         {
-                            {0.5, 0.0},
-                            {0.0, 0.5},
-                            {0.5, 0.5}
-                        };
+                            static constexpr double OFFSETS[3][2] =
+                            {
+                                {0.5, 0.0},
+                                {0.0, 0.5},
+                                {0.5, 0.5}
+                            };
 
-                        for (const auto& offset : OFFSETS)
-                        {
-                            const EscapeResult sample = computeEscape(
-                                x + dx * offset[0],
-                                y + dy * offset[1],
-                                config.maxIterations
-                            );
+                            for (const auto& offset : OFFSETS)
+                            {
+                                const EscapeResult sample = computeEscape(
+                                    x + dx * offset[0],
+                                    y + dy * offset[1],
+                                    config.maxIterations
+                                );
 
-                            smoothSum += isInterior(sample, config.maxIterations)
-                                ? static_cast<double>(config.maxIterations)
-                                : computeSmoothIterations(sample);
+                                smoothSum += isInterior(sample, config.maxIterations)
+                                    ? static_cast<double>(config.maxIterations)
+                                    : computeSmoothIterations(sample);
+                            }
+
+                            smoothSum *= 0.25;
                         }
-
-                        smoothSum *= 0.25;
 
                         ++localInterestingCount;
                     }

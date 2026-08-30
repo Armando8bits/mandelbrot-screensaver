@@ -20,6 +20,18 @@ struct MandelbrotConfig
     double scale;
 
     int maxIterations;
+
+    // El supersampleo 4x de los píxeles de borde (ver
+    // generateRows en mandelbrot.cpp) es justo el gasto más caro
+    // en el momento más caro: zoom profundo, maxIterations alto,
+    // aritmética double-double. Cuando el presupuesto de
+    // rendimiento ya está exigido al máximo (ver renderScale en
+    // main.cpp), desactivar esto es lo primero que se sacrifica
+    // — antes que dejar un solo fotograma tardar varios segundos
+    // en calcularse, lo que se siente como que toda la máquina
+    // dejó de responder (ni el mouse para cerrar el screensaver
+    // reacciona a tiempo).
+    bool allowSupersampling;
 };
 
 struct MandelbrotResult

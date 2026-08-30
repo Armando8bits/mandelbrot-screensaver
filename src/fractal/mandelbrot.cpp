@@ -157,7 +157,8 @@ namespace
         int rowStart,
         int rowEnd,
         std::vector<uint8_t>& pixels,
-        PartialStats& stats
+        PartialStats& stats,
+        const std::atomic<bool>* cancelFlag
     )
     {
         const int width = config.width;
@@ -182,6 +183,16 @@ namespace
 
         for (int py = rowStart; py < rowEnd; ++py)
         {
+            // Chequeo de cancelación por fila: si se pidió
+            // abortar (screensaver cerrándose), corta acá en vez
+            // de terminar las filas restantes. El resultado queda
+            // incompleto, pero quien llama ya sabe que debe
+            // descartarlo en ese caso (ver generateMandelbrot).
+            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed))
+            {
+                break;
+            }
+
             const Coord y =
                 yMin + yRange * (static_cast<double>(py) / height);
 
@@ -286,13 +297,14 @@ namespace
         const Coord& centerY,
         unsigned int threadCount,
         std::vector<uint8_t>& pixels,
-        std::vector<PartialStats>& partials
+        std::vector<PartialStats>& partials,
+        const std::atomic<bool>* cancelFlag
     )
     {
         if (threadCount <= 1)
         {
             generateRows<Coord>(
-                config, centerX, centerY, 0, config.height, pixels, partials[0]
+                config, centerX, centerY, 0, config.height, pixels, partials[0], cancelFlag
             );
             return;
         }
@@ -320,7 +332,8 @@ namespace
                 rowStart,
                 rowEnd,
                 std::ref(pixels),
-                std::ref(partials[i])
+                std::ref(partials[i]),
+                cancelFlag
             );
 
             rowStart = rowEnd;
@@ -335,7 +348,8 @@ namespace
 
 
 MandelbrotResult generateMandelbrot(
-    const MandelbrotConfig& config
+    const MandelbrotConfig& config,
+    const std::atomic<bool>* cancelFlag
 )
 {
     std::vector<uint8_t> pixels(
@@ -361,14 +375,14 @@ MandelbrotResult generateMandelbrot(
     {
         runGeneration<DoubleDouble>(
             config, config.centerX, config.centerY,
-            threadCount, pixels, partials
+            threadCount, pixels, partials, cancelFlag
         );
     }
     else
     {
         runGeneration<double>(
             config, approx(config.centerX), approx(config.centerY),
-            threadCount, pixels, partials
+            threadCount, pixels, partials, cancelFlag
         );
     }
 

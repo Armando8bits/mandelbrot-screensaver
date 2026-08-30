@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <vector>
 #include <cstdint>
 
@@ -45,6 +46,14 @@ struct MandelbrotResult
     double interestingFraction;
 };
 
+// cancelFlag es opcional: si no es null y se pone en true a mitad
+// de camino (por ejemplo, porque el screensaver se está cerrando),
+// el cálculo corta en cuanto lo nota — en el peor caso, lo que
+// tarda en procesar el resto de una sola fila — en vez de terminar
+// las maxIterations restantes del fotograma. El resultado queda
+// incompleto en ese caso; es responsabilidad de quien llama
+// descartarlo.
 MandelbrotResult generateMandelbrot(
-    const MandelbrotConfig& config
+    const MandelbrotConfig& config,
+    const std::atomic<bool>* cancelFlag = nullptr
 );

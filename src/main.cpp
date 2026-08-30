@@ -3,10 +3,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <iostream>
+#include <mutex>
 #include <random>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "fractal/mandelbrot.hpp"
@@ -58,21 +63,20 @@ namespace
 
     constexpr double TARGET_FRAME_SECONDS = 1.0 / 30.0;
 
-    // En zoom profundo (maxIterations alto + aritmética
-    // double-double) el piso de resolución es lo único que evita
-    // que un fotograma tarde varios segundos en calcularse — y
-    // mientras eso pasa, el bucle principal no vuelve a llamar
-    // glfwPollEvents(), así que ni el mouse para cerrar el
-    // screensaver reacciona a tiempo. Un piso bajo (imagen borrosa
-    // por un instante) es preferible a que la máquina entera
-    // parezca trabada.
-    constexpr double MIN_RENDER_SCALE = 0.08;
+    // El cálculo del fractal corre en un hilo de fondo (ver
+    // FractalWorker más abajo), así que un fotograma caro ya no
+    // congela la respuesta al mouse/teclado: este piso dejó de
+    // ser una medida de emergencia contra eso. Ahora es puramente
+    // una cuestión de fluidez — una resolución más baja significa
+    // resultados más frecuentes del hilo de fondo, así que el
+    // zoom da menos saltos visibles en los momentos más caros a
+    // costa de una imagen algo menos nítida en esos instantes.
+    constexpr double MIN_RENDER_SCALE = 0.3;
 
-    // Por debajo de este renderScale, el sistema ya está exigido
-    // al máximo por rendimiento: ahí se desactiva el supersampleo
-    // de los bordes (ver allowSupersampling en mandelbrot.hpp)
-    // como medida adicional, antes que confiar solo en bajar la
-    // resolución.
+    // Por debajo de este renderScale se desactiva el supersampleo
+    // de los bordes (ver allowSupersampling en mandelbrot.hpp):
+    // es el gasto más caro, y en los momentos donde ya hace falta
+    // bajar tanto la resolución no vale la pena pagarlo también.
     constexpr double SUPERSAMPLING_MIN_RENDER_SCALE = 0.5;
 
     // --------------------------------------------------------
@@ -283,6 +287,163 @@ namespace
         // R2.1/2.C(1/2) — Mu-Ency (mrob.com). Panorámico.
         Target{ singleWaypoint(-1.36, 0.005, 0.1) },
     }};
+
+    // --------------------------------------------------------
+    // Cálculo del fractal en un hilo de fondo
+    //
+    // generateMandelbrot puede tardar bastante en zoom profundo
+    // (maxIterations alto, aritmética double-double). Si se
+    // llamara directamente desde el bucle principal, ese hilo no
+    // podría volver a glfwPollEvents() hasta terminar: el
+    // mouse/teclado para cerrar el screensaver tardaría en
+    // reaccionar exactamente lo que tarde ese fotograma.
+    //
+    // FractalWorker corre generateMandelbrot en un hilo aparte.
+    // El hilo principal publica la configuración deseada en cada
+    // vuelta del bucle (submit reemplaza cualquier pendiente aún
+    // no tomada: solo interesa la más reciente) y recoge el
+    // último resultado terminado sin bloquearse nunca
+    // (tryTakeResult); si todavía no hay uno nuevo, sigue
+    // mostrando el último fotograma ya subido. Todas las llamadas
+    // a OpenGL siguen en el hilo principal — este hilo solo hace
+    // la parte puramente numérica.
+    // --------------------------------------------------------
+
+    struct FractalFrame
+    {
+        MandelbrotResult result;
+        int width = 0;
+        int height = 0;
+        double computeSeconds = 0.0;
+    };
+
+    class FractalWorker
+    {
+    public:
+        void start()
+        {
+            thread_ = std::thread(&FractalWorker::run, this);
+        }
+
+        // Si el hilo está a mitad de un cómputo caro, no espera a
+        // que termine solo: stopRequested_ es la misma bandera que
+        // se pasa como cancelFlag a generateMandelbrot, así que el
+        // cálculo en curso corta casi al instante (ver el chequeo
+        // por fila en generateRows) en vez de correr hasta el
+        // final. Sin esto, cerrar el screensaver justo en ese
+        // instante quedaría tan trabado como el problema original
+        // que este hilo de fondo vino a resolver.
+        void stop()
+        {
+            if (!thread_.joinable())
+            {
+                return;
+            }
+
+            stopRequested_.store(true, std::memory_order_relaxed);
+
+            configCv_.notify_one();
+            thread_.join();
+        }
+
+        ~FractalWorker()
+        {
+            stop();
+        }
+
+        void submit(const MandelbrotConfig& config)
+        {
+            {
+                std::lock_guard<std::mutex> lock(configMutex_);
+                pendingConfig_ = config;
+                hasPendingConfig_ = true;
+            }
+
+            configCv_.notify_one();
+        }
+
+        // Si hay un resultado nuevo listo, lo entrega (moviéndolo)
+        // y devuelve true; si no, devuelve false sin bloquear.
+        bool tryTakeResult(FractalFrame& out)
+        {
+            std::lock_guard<std::mutex> lock(resultMutex_);
+
+            if (!hasResult_)
+            {
+                return false;
+            }
+
+            out = std::move(latestFrame_);
+            hasResult_ = false;
+            return true;
+        }
+
+    private:
+        void run()
+        {
+            while (!stopRequested_.load(std::memory_order_relaxed))
+            {
+                MandelbrotConfig config;
+
+                {
+                    std::unique_lock<std::mutex> lock(configMutex_);
+
+                    configCv_.wait(lock, [this]
+                    {
+                        return hasPendingConfig_ ||
+                               stopRequested_.load(std::memory_order_relaxed);
+                    });
+
+                    if (stopRequested_.load(std::memory_order_relaxed))
+                    {
+                        return;
+                    }
+
+                    config = pendingConfig_;
+                    hasPendingConfig_ = false;
+                }
+
+                const double start = glfwGetTime();
+                MandelbrotResult result = generateMandelbrot(config, &stopRequested_);
+                const double elapsed = glfwGetTime() - start;
+
+                if (stopRequested_.load(std::memory_order_relaxed))
+                {
+                    // Se pidió salir a mitad de este cálculo: el
+                    // resultado quedó incompleto (cortado por
+                    // cancelFlag), así que se descarta en vez de
+                    // publicarlo.
+                    return;
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(resultMutex_);
+
+                    latestFrame_ = FractalFrame
+                    {
+                        std::move(result),
+                        config.width,
+                        config.height,
+                        elapsed
+                    };
+
+                    hasResult_ = true;
+                }
+            }
+        }
+
+        std::thread thread_;
+
+        std::mutex configMutex_;
+        std::condition_variable configCv_;
+        MandelbrotConfig pendingConfig_{};
+        bool hasPendingConfig_ = false;
+        std::atomic<bool> stopRequested_{false};
+
+        std::mutex resultMutex_;
+        FractalFrame latestFrame_{};
+        bool hasResult_ = false;
+    };
 
     struct AppState
     {
@@ -517,6 +678,32 @@ int main(int argc, char** argv)
     double transitionElapsed = 0.0;
 
     // --------------------------------------------------------
+    // Primer fotograma: se calcula de forma síncrona antes de
+    // arrancar el hilo de fondo, para no mostrar la textura del
+    // Renderer sin inicializar mientras se espera el primer
+    // resultado async.
+    // --------------------------------------------------------
+
+    const MandelbrotConfig initialConfig
+    {
+        framebufferWidth,
+        framebufferHeight,
+        TARGETS[visitOrder[0]].chain[0].x,
+        TARGETS[visitOrder[0]].chain[0].y,
+        START_SCALE,
+        BASE_ITERATIONS,
+        true
+    };
+
+    const MandelbrotResult initialResult = generateMandelbrot(initialConfig);
+    renderer.updateTexture(framebufferWidth, framebufferHeight, initialResult.pixels);
+
+    double lastInterestingFraction = initialResult.interestingFraction;
+
+    FractalWorker worker;
+    worker.start();
+
+    // --------------------------------------------------------
     // Loop principal
     // --------------------------------------------------------
 
@@ -631,40 +818,56 @@ int main(int argc, char** argv)
             allowSupersampling
         };
 
-        const double computeStart = glfwGetTime();
+        // Publica la configuración deseada para este instante (el
+        // hilo de fondo la toma en cuanto termina con la anterior;
+        // si todavía no llegó a tomarla, la reemplaza — nunca hace
+        // falta calcular una configuración vieja de más) y recoge
+        // el último resultado terminado sin bloquearse. Mientras
+        // no haya uno nuevo, se sigue mostrando el último
+        // fotograma ya subido: el bucle nunca espera al cálculo.
+        worker.submit(config);
 
-        const MandelbrotResult result = generateMandelbrot(config);
+        FractalFrame frame;
 
-        const double computeSeconds = glfwGetTime() - computeStart;
-
-        if (computeSeconds > TARGET_FRAME_SECONDS)
+        if (worker.tryTakeResult(frame))
         {
-            // El costo por píxel escala aproximadamente con
-            // renderScale², así que corregimos con la raíz
-            // cuadrada de cuánto nos pasamos del presupuesto.
-            // Esto reacciona de una sola vez a un salto grande
-            // de costo (como entrar a double-double) en vez de
-            // tardar decenas de fotogramas en converger con un
-            // recorte fijo del 10%.
-            const double correction =
-                std::sqrt(TARGET_FRAME_SECONDS / computeSeconds);
+            if (frame.computeSeconds > TARGET_FRAME_SECONDS)
+            {
+                // El costo por píxel escala aproximadamente con
+                // renderScale², así que corregimos con la raíz
+                // cuadrada de cuánto nos pasamos del presupuesto.
+                // Esto reacciona de una sola vez a un salto grande
+                // de costo (como entrar a double-double) en vez de
+                // tardar decenas de fotogramas en converger con un
+                // recorte fijo del 10%.
+                const double correction =
+                    std::sqrt(TARGET_FRAME_SECONDS / frame.computeSeconds);
 
-            renderScale = std::max(
-                MIN_RENDER_SCALE,
-                renderScale * std::min(0.9, correction)
-            );
-        }
-        else if (computeSeconds < TARGET_FRAME_SECONDS * 0.5)
-        {
-            renderScale = std::min(1.0, renderScale * 1.03);
+                renderScale = std::max(
+                    MIN_RENDER_SCALE,
+                    renderScale * std::min(0.9, correction)
+                );
+            }
+            else if (frame.computeSeconds < TARGET_FRAME_SECONDS * 0.5)
+            {
+                renderScale = std::min(1.0, renderScale * 1.03);
+            }
+
+            lastInterestingFraction = frame.result.interestingFraction;
+
+            renderer.updateTexture(frame.width, frame.height, frame.result.pixels);
         }
 
         // Ver BOREDOM_GRACE_SCALE_FRACTION: no contamos como
         // aburrida la vista panorámica inicial de cada objetivo.
+        // lastInterestingFraction queda del último resultado
+        // recibido: puede quedar unos fotogramas "atrás" del
+        // hilo de fondo en los momentos más caros, pero sigue
+        // siendo una señal real, solo un poco demorada.
         const bool pastBoredomGrace =
             scale < START_SCALE * BOREDOM_GRACE_SCALE_FRACTION;
 
-        if (pastBoredomGrace && result.interestingFraction < INTERESTING_THRESHOLD)
+        if (pastBoredomGrace && lastInterestingFraction < INTERESTING_THRESHOLD)
         {
             boringSeconds += dt;
         }
@@ -679,7 +882,7 @@ int main(int argc, char** argv)
         // Suavizado para que el cambio de velocidad no se note
         // como un salto.
         const double zoomBoostTarget =
-            (result.interestingFraction < INTERESTING_THRESHOLD)
+            (lastInterestingFraction < INTERESTING_THRESHOLD)
                 ? BOREDOM_ZOOM_BOOST
                 : 1.0;
 
@@ -687,8 +890,6 @@ int main(int argc, char** argv)
             1.0 - std::pow(1.0 - BOREDOM_BOOST_RAMP_PER_SECOND, dt);
 
         zoomBoost += (zoomBoostTarget - zoomBoost) * boostBlend;
-
-        renderer.updateTexture(renderWidth, renderHeight, result.pixels);
 
         if (transitionActive && transitionElapsed >= TRANSITION_DURATION_SECONDS)
         {
@@ -706,7 +907,13 @@ int main(int argc, char** argv)
 
     // --------------------------------------------------------
     // Liberar recursos
+    //
+    // El hilo de fondo se detiene antes que nada: no llama
+    // funciones de OpenGL, pero sí glfwGetTime(), que no es
+    // seguro usar después de glfwTerminate().
     // --------------------------------------------------------
+
+    worker.stop();
 
     glfwDestroyWindow(window);
     glfwTerminate();

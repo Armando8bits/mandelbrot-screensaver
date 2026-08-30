@@ -5,6 +5,8 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -23,12 +25,6 @@ namespace
     // reloj; aplicada por segundo (no por fotograma) para no
     // depender de los FPS reales.
     constexpr double ZOOM_SPEED_PER_SECOND = 0.406;   // ~0.985^60
-
-    // Más allá de este nivel de zoom, un double de 64 bits ya
-    // no tiene precisión suficiente y la imagen se degrada en
-    // bloques/ruido. Reiniciamos el recorrido antes de llegar
-    // ahí.
-    constexpr double MIN_SCALE = 1e-13;
 
     constexpr int BASE_ITERATIONS = 150;
     constexpr int MAX_ITERATIONS_CAP = 1500;
@@ -65,26 +61,144 @@ namespace
     constexpr double INTERESTING_THRESHOLD = 0.05;
     constexpr double BORING_TIME_LIMIT_SECONDS = 3.0;
 
-    struct Point
+    // --------------------------------------------------------
+    // Cadena de waypoints por objetivo
+    //
+    // Cada punto de interés no es una sola coordenada: es una
+    // cadena de coordenadas cada vez más precisas, todas
+    // publicadas por la misma fuente para el mismo lugar físico
+    // (no puntos distintos adivinados por interpolación). A
+    // medida que el zoom se acerca al límite de precisión
+    // verificado de un eslabón, se pasa al siguiente, que ya
+    // viene confirmado por la fuente en vez de calculado en
+    // tiempo real. Como eslabones consecutivos difieren solo en
+    // los últimos dígitos decimales —mucho menos que la escala
+    // a la que se activan—, el cambio de coordenada es
+    // imperceptible: no hay salto, solo más precisión.
+    //
+    // El threshold del ÚLTIMO eslabón de cada objetivo funciona
+    // además como el límite de zoom seguro de ese objetivo: al
+    // caer por debajo, se pasa al siguiente punto de TARGETS.
+    // --------------------------------------------------------
+
+    constexpr int WAYPOINT_CHAIN_LENGTH = 8;
+
+    struct Waypoint
     {
         double x;
         double y;
+
+        // Escala a partir de la cual conviene pasar al
+        // siguiente eslabón (o, en el último, al siguiente
+        // objetivo de TARGETS).
+        double threshold;
     };
 
-    // Puntos de interés sobre el borde del conjunto. La cámara
-    // se centra en uno de ellos desde el primer fotograma (no
-    // hay paneo): con START_SCALE de por medio, cualquiera de
-    // estos puntos ya muestra el conjunto completo, así que
-    // acercar el zoom hacia el mismo punto todo el recorrido es
-    // lo que produce el efecto de "zoom hacia un objeto". Se
-    // usan en orden para dar variedad a un screensaver que
-    // puede pasar horas corriendo sin supervisión.
-    constexpr std::array<Point, 4> TARGETS =
+    struct Target
+    {
+        std::array<Waypoint, WAYPOINT_CHAIN_LENGTH> chain;
+    };
+
+    // Repite el mismo punto en toda la cadena: para objetivos
+    // que solo tienen una coordenada verificada (sin secuencia
+    // de refinamiento publicada), válida hasta minScale.
+    constexpr std::array<Waypoint, WAYPOINT_CHAIN_LENGTH> singleWaypoint(
+        double x,
+        double y,
+        double minScale
+    )
+    {
+        std::array<Waypoint, WAYPOINT_CHAIN_LENGTH> chain{};
+
+        for (auto& waypoint : chain)
+        {
+            waypoint = Waypoint{x, y, minScale};
+        }
+
+        return chain;
+    }
+
+    // Puntos de interés sobre el borde del conjunto, tomados de
+    // fuentes públicas verificables (no escritos de memoria) y
+    // usados en orden para dar variedad a un screensaver que
+    // puede pasar horas corriendo sin supervisión. La cámara se
+    // centra en uno de ellos desde el primer fotograma (no hay
+    // paneo): con START_SCALE de por medio, cualquiera de estos
+    // puntos ya muestra el conjunto completo, así que acercar el
+    // zoom hacia el mismo punto todo el recorrido es lo que
+    // produce el efecto de "zoom hacia un objeto".
+    constexpr std::array<Target, 9> TARGETS =
     {{
-        { -0.743643887037151, 0.131825904205330 },
-        { -0.7746806106269039, -0.1374168856037867 },
-        { -1.25066, 0.02012 },
-        { 0.28693186889504513, 0.014286693904085048 },
+        // Seahorse Valley — la coordenada más citada del
+        // Mandelbrot (coincide con la secuencia de zoom del
+        // artículo de Wikipedia). Precisión de 15 dígitos,
+        // suficiente para acercar hasta el límite práctico de
+        // un double de 64 bits.
+        Target{ singleWaypoint(
+            -0.743643887037151, 0.131825904205330, 1e-13
+        ) },
+
+        // Secuencia de zoom anidado dentro de Seahorse Valley,
+        // hacia un conjunto de Julia incrustado ("EJS") — Mu-Ency
+        // (mrob.com), Robert Munafo. Cada eslabón es la
+        // coordenada que la fuente documenta como válida a partir
+        // de esa magnificación; el último ya está en el límite de
+        // precisión de un double, no del dato original (la fuente
+        // sigue afinándolo hasta 9.375e-17).
+        Target{{{
+            { -0.74453892,         0.12172418,          1e-4    },
+            { -0.744539761,        0.121724001,         6.25e-6 },
+            { -0.7445398671,       0.1217237421,        3.906e-7},
+            { -0.74453985651,      0.12172377365,       3.072e-8},
+            { -0.7445398603558,    0.1217237736544,     9.6e-10 },
+            { -0.74453986035590,   0.12172377389443,    6.0e-11 },
+            { -0.744539860355905,  0.121723773894425,   7.5e-12 },
+            { -0.7445398603559061, 0.1217237738944253,  9.375e-13},
+        }}},
+
+        // --------------------------------------------------
+        // Regla estricta para todo lo que sigue: minScale nunca
+        // va más profundo que la magnificación que la fuente
+        // documenta explícitamente. Si la fuente no da ninguna
+        // magnificación, se trata como punto "panorámico"
+        // (minScale = 0.1): sirve para variedad de forma general,
+        // no para zoom profundo, porque no hay nada que respalde
+        // que la coordenada siga siendo precisa más allá de eso.
+        // --------------------------------------------------
+
+        // Elephant Valley (cúspide R2.C(0)) — Mu-Ency (mrob.com).
+        // Documentada hasta magnificación 0.1 exactamente.
+        Target{ singleWaypoint(0.29833, 0.00111, 0.1) },
+
+        // "Lightning" (dendritas del borde occidental) —
+        // coincide con el catálogo de miniwebtool.com, que no
+        // documenta magnificación. Panorámico.
+        Target{ singleWaypoint(-1.25066, 0.02012, 0.1) },
+
+        // Punta de la antena occidental (R2F(1/2B1)S) — Mu-Ency
+        // (mrob.com), sección "tip refinement" (no "nucleus"). 16
+        // dígitos con magnificación documentada directamente por
+        // la fuente.
+        Target{ singleWaypoint(
+            -1.790327491999346, 0.0, 8.4e-13
+        ) },
+
+        // Triple Spiral Valley, R2.C(1/3) — Mu-Ency (mrob.com).
+        // "Cusp" aquí es una región externa, no un punto exacto
+        // del borde; sin magnificación documentada. Panorámico.
+        Target{ singleWaypoint(0.088, 0.654, 0.1) },
+
+        // Quad Spiral Valley, R2.C(1/4) — Mu-Ency (mrob.com).
+        // Mismo caso que el anterior. Panorámico.
+        Target{ singleWaypoint(0.274, 0.482, 0.1) },
+
+        // Double Scepter Valley, R2.1/3.C(1/2) — Mu-Ency
+        // (mrob.com). Panorámico.
+        Target{ singleWaypoint(0.100, 0.838, 0.1) },
+
+        // Scepter Valley (Seahorse Valley West),
+        // R2.1/2.C(1/2) — Mu-Ency (mrob.com). Panorámico.
+        Target{ singleWaypoint(-1.36, 0.005, 0.1) },
     }};
 
     struct AppState
@@ -271,7 +385,17 @@ int main(int argc, char** argv)
 
     double scale = START_SCALE;
 
-    size_t targetIndex = 0;
+    // Orden en el que se visitan los puntos de TARGETS. Se
+    // baraja al arrancar y cada vez que se completa una vuelta
+    // completa, para que la secuencia no sea siempre la misma
+    // ni se sienta repetitiva en una ejecución larga.
+    std::mt19937 rng(std::random_device{}());
+
+    std::array<size_t, TARGETS.size()> visitOrder{};
+    std::iota(visitOrder.begin(), visitOrder.end(), size_t{0});
+    std::shuffle(visitOrder.begin(), visitOrder.end(), rng);
+
+    size_t visitPosition = 0;
 
     double lastTime = glfwGetTime();
 
@@ -301,18 +425,42 @@ int main(int argc, char** argv)
 
         scale *= std::pow(ZOOM_SPEED_PER_SECOND, dt);
 
-        if (scale < MIN_SCALE || boringSeconds > BORING_TIME_LIMIT_SECONDS)
+        const double targetMinScale =
+            TARGETS[visitOrder[visitPosition]]
+                .chain[WAYPOINT_CHAIN_LENGTH - 1].threshold;
+
+        if (scale < targetMinScale || boringSeconds > BORING_TIME_LIMIT_SECONDS)
         {
-            targetIndex = (targetIndex + 1) % TARGETS.size();
+            ++visitPosition;
+
+            if (visitPosition >= visitOrder.size())
+            {
+                visitPosition = 0;
+                std::shuffle(visitOrder.begin(), visitOrder.end(), rng);
+            }
+
             scale = START_SCALE;
             renderScale = 1.0;
             boringSeconds = 0.0;
         }
 
-        const Point& target = TARGETS[targetIndex];
+        // Eslabón activo de la cadena: el más profundo cuyo
+        // umbral ya superamos (ver "Cadena de waypoints por
+        // objetivo" más arriba).
+        const auto& chain = TARGETS[visitOrder[visitPosition]].chain;
 
-        const double centerX = target.x;
-        const double centerY = target.y;
+        int activeWaypoint = 0;
+
+        for (int i = 0; i < WAYPOINT_CHAIN_LENGTH - 1; ++i)
+        {
+            if (scale < chain[i].threshold)
+            {
+                activeWaypoint = i + 1;
+            }
+        }
+
+        const double centerX = chain[activeWaypoint].x;
+        const double centerY = chain[activeWaypoint].y;
 
         // Cuanto más cerca del borde del fractal estamos, más
         // iteraciones hacen falta para conservar el detalle.

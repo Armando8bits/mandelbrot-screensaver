@@ -46,6 +46,7 @@ namespace
         uniform sampler2D uFractalTexture;
         uniform sampler2D uPreviousTexture;
         uniform float uBlend;
+        uniform float uZoomFactor;
 
         // Promedio 3x3 mezclado al 50% con el píxel sin difuminar:
         // el color por iteraciones puede cambiar bruscamente entre
@@ -77,9 +78,23 @@ namespace
             return mix(sharp, blurred, 0.5);
         }
 
+        // Acerca digitalmente hacia el centro: recorta una región
+        // más chica de la textura (dividiendo por zoomFactor) y la
+        // estira a pantalla completa. Con zoomFactor = 1.0 es la
+        // identidad. Nunca sale de los bordes de la textura porque
+        // zoomFactor >= 1.0 siempre reduce la región muestreada.
+        vec2 digitalZoomUv(vec2 uv, float zoomFactor)
+        {
+            return (uv - vec2(0.5)) / zoomFactor + vec2(0.5);
+        }
+
         void main()
         {
-            vec4 current = blurredSample(uFractalTexture, vTexCoord);
+            vec4 current = blurredSample(
+                uFractalTexture,
+                digitalZoomUv(vTexCoord, uZoomFactor)
+            );
+
             vec4 previous = blurredSample(uPreviousTexture, vTexCoord);
             fragColor = mix(previous, current, uBlend);
         }
@@ -99,7 +114,8 @@ Renderer::Renderer(int width, int height)
       shaderProgram_(0),
       textureUniformLocation_(-1),
       previousTextureUniformLocation_(-1),
-      blendUniformLocation_(-1)
+      blendUniformLocation_(-1),
+      zoomFactorUniformLocation_(-1)
 {
     // --------------------------------------------------------
     // Crear texturas OpenGL
@@ -271,6 +287,11 @@ Renderer::Renderer(int width, int height)
     blendUniformLocation_ = glGetUniformLocation(
         shaderProgram_,
         "uBlend"
+    );
+
+    zoomFactorUniformLocation_ = glGetUniformLocation(
+        shaderProgram_,
+        "uZoomFactor"
     );
 }
 
@@ -482,7 +503,7 @@ void Renderer::beginTransition()
 }
 
 
-void Renderer::render(float blend)
+void Renderer::render(float blend, float zoomFactor)
 {
     // --------------------------------------------------------
     // Limpiar pantalla
@@ -518,6 +539,7 @@ void Renderer::render(float blend)
     glUniform1i(previousTextureUniformLocation_, 1);
 
     glUniform1f(blendUniformLocation_, blend);
+    glUniform1f(zoomFactorUniformLocation_, zoomFactor);
 
 
     // --------------------------------------------------------

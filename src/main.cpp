@@ -155,6 +155,17 @@ namespace
 
     constexpr double TRANSITION_DURATION_SECONDS = 0.6;
 
+    // El cálculo del fractal corre en un hilo de fondo (ver
+    // FractalWorker) y puede quedar atrás de la animación real en
+    // los momentos más caros del zoom (maxIterations alto,
+    // aritmética double-double). Mientras eso pasa, en vez de
+    // dejar la imagen congelada hasta el próximo resultado real,
+    // se acerca digitalmente la última textura calculada para
+    // seguir dando sensación de movimiento continuo. Este techo
+    // evita que un atraso extremo se vea como una mancha
+    // borrosa sin límite.
+    constexpr double MAX_DIGITAL_ZOOM_FACTOR = 4.0;
+
     struct Waypoint
     {
         // En double-double: por debajo de ~1e-13 de escala, un
@@ -317,6 +328,13 @@ namespace
         int width = 0;
         int height = 0;
         double computeSeconds = 0.0;
+
+        // scale con el que se calculó este fotograma: permite
+        // comparar contra el scale actual (que sigue avanzando en
+        // tiempo real aunque este resultado haya quedado atrás) y
+        // así saber cuánto "zoom digital" hace falta para disimular
+        // la espera (ver zoomFactor en el bucle principal).
+        double scale = 0.0;
     };
 
     class FractalWorker
@@ -435,7 +453,8 @@ namespace
                         std::move(result),
                         config.width,
                         config.height,
-                        elapsed
+                        elapsed,
+                        config.scale
                     };
 
                     hasResult_ = true;
@@ -773,6 +792,13 @@ int main(int argc, char** argv)
 
     double lastInterestingFraction = initialResult.interestingFraction;
 
+    // scale con el que se generó la textura actualmente mostrada.
+    // Sirve para calcular cuánto "zoom digital" aplicar mientras
+    // se espera el próximo resultado real (ver zoomFactor más
+    // abajo): si scale ya avanzó más allá de esto, la imagen en
+    // pantalla quedó atrás de la animación real.
+    double lastFrameScale = START_SCALE;
+
     FractalWorker worker;
     worker.start();
 
@@ -830,6 +856,11 @@ int main(int argc, char** argv)
             renderScale = 1.0;
             boringSeconds = 0.0;
             zoomBoost = 1.0;
+
+            // Evita un zoomFactor sin sentido comparando el scale
+            // profundo del objetivo anterior contra el START_SCALE
+            // recién reiniciado (ver zoomFactor más abajo).
+            lastFrameScale = scale;
         }
 
         // Eslabón activo de la cadena: el más profundo cuyo
@@ -927,6 +958,7 @@ int main(int argc, char** argv)
             }
 
             lastInterestingFraction = frame.result.interestingFraction;
+            lastFrameScale = frame.scale;
 
             renderer.updateTexture(frame.width, frame.height, frame.result.pixels);
         }
@@ -973,7 +1005,18 @@ int main(int argc, char** argv)
             ? static_cast<float>(transitionElapsed / TRANSITION_DURATION_SECONDS)
             : 1.0f;
 
-        renderer.render(transitionBlend);
+        // Cuánto avanzó la animación real del zoom desde que se
+        // generó la textura que se está mostrando: si el hilo de
+        // fondo va atrasado, esto compensa con un acercamiento
+        // digital barato en vez de dejar la imagen congelada hasta
+        // que llegue el próximo resultado real (ver zoomFactor en
+        // Renderer::render). Se acota para no volverse una mancha
+        // borrosa si el atraso fuera extremo.
+        const float zoomFactor = static_cast<float>(
+            std::clamp(lastFrameScale / scale, 1.0, MAX_DIGITAL_ZOOM_FACTOR)
+        );
+
+        renderer.render(transitionBlend, zoomFactor);
 
         glfwSwapBuffers(window);
     }

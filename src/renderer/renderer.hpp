@@ -31,7 +31,17 @@ public:
     // textura actual (caso normal); valores menores mezclan con
     // la textura congelada por beginTransition(), usado durante
     // el crossfade al cambiar de objetivo.
-    void render(float blend = 1.0f);
+    //
+    // zoomFactor >= 1.0 acerca digitalmente la textura actual
+    // (recorta hacia el centro y estira) en vez de mostrarla tal
+    // cual: el cálculo del fractal corre en un hilo de fondo (ver
+    // FractalWorker en main.cpp) y puede quedar unos fotogramas
+    // atrás de la animación real del zoom en los momentos más
+    // caros. Mientras se espera el próximo resultado real, este
+    // zoom aproximado disimula esa espera continuando el
+    // movimiento en vez de dejar la imagen congelada y saltar de
+    // golpe cuando por fin llega el fotograma nuevo.
+    void render(float blend = 1.0f, float zoomFactor = 1.0f);
 
 private:
     unsigned int compileShader(unsigned int type, const char* source);
@@ -52,4 +62,5 @@ private:
     int textureUniformLocation_;
     int previousTextureUniformLocation_;
     int blendUniformLocation_;
+    int zoomFactorUniformLocation_;
 };

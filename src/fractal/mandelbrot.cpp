@@ -73,6 +73,24 @@ namespace
         Coord zx(0.0);
         Coord zy(0.0);
 
+        // Detección de periodicidad ("Plotting algorithms for the
+        // Mandelbrot set"): si la órbita repite exactamente un
+        // punto ya visto, quedó atrapada en un ciclo y es
+        // matemáticamente imposible que escape después — no hace
+        // falta seguir iterando hasta maxIterations para saberlo.
+        // El intervalo entre checkpoints se duplica cada vez
+        // (estilo Brent) para detectar ciclos de cualquier
+        // longitud con overhead logarítmico. Sin esto, todo punto
+        // interior que no cae en isInsideMainBulbs (la mayoría de
+        // las minicopias del conjunto) pagaría el costo completo
+        // de maxIterations en cada fotograma; con maxIterations
+        // creciendo con la profundidad del zoom, ese costo deja
+        // de ser despreciable.
+        double checkX = 0.0;
+        double checkY = 0.0;
+        int checkPeriod = 1;
+        int checkCounter = 0;
+
         int iteration = 0;
 
         while (
@@ -87,6 +105,23 @@ namespace
             zy = newZy;
 
             ++iteration;
+
+            const double ax = approx(zx);
+            const double ay = approx(zy);
+
+            if (ax == checkX && ay == checkY)
+            {
+                iteration = maxIterations;
+                break;
+            }
+
+            if (++checkCounter >= checkPeriod)
+            {
+                checkCounter = 0;
+                checkPeriod *= 2;
+                checkX = ax;
+                checkY = ay;
+            }
         }
 
         return EscapeResult{iteration, toDouble(zx), toDouble(zy)};

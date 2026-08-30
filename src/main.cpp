@@ -26,7 +26,21 @@ namespace
     constexpr double ZOOM_SPEED_PER_SECOND = 0.406;   // ~0.985^60
 
     constexpr int BASE_ITERATIONS = 150;
-    constexpr int MAX_ITERATIONS_CAP = 1500;
+
+    // Iteraciones que se suman por cada octava de zoom (cada vez
+    // que scale se reduce a la mitad). Con el coeficiente y el
+    // techo anteriores (40 y 1500) el límite se alcanzaba a
+    // scale ~2.2e-10 — mucho antes de que los objetivos más
+    // profundos terminaran su recorrido (Seahorse Valley llega a
+    // 1e-13, la cadena EJS a 1.172e-17). A partir de ahí,
+    // cualquier píxel del borde que necesitara más iteraciones
+    // para escapar se clasificaba como "interior" (ver
+    // escapeToT en mandelbrot.cpp) y se pintaba negro por error:
+    // eso es lo que se veía como zonas negras crecientes en las
+    // fases finales, dando la falsa sensación de que el zoom
+    // había "terminado" en vez de seguir revelando detalle.
+    constexpr double ITERATIONS_PER_OCTAVE = 90.0;
+    constexpr int MAX_ITERATIONS_CAP = 6000;
 
     // --------------------------------------------------------
     // Presupuesto de rendimiento
@@ -567,7 +581,7 @@ int main(int argc, char** argv)
         const int maxIterations = std::min(
             MAX_ITERATIONS_CAP,
             BASE_ITERATIONS + static_cast<int>(
-                40.0 * std::log2(START_SCALE / scale)
+                ITERATIONS_PER_OCTAVE * std::log2(START_SCALE / scale)
             )
         );
 

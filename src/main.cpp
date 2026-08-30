@@ -464,6 +464,17 @@ namespace
         bool hasResult_ = false;
     };
 
+    // Algunos sistemas reposicionan el cursor más de una vez al
+    // entrar en pantalla completa (por ejemplo, un primer ajuste
+    // y luego otro al terminar de acomodar varios monitores o el
+    // escalado de DPI) — no es interacción real del usuario, pero
+    // el screensaver no puede distinguirla de un movimiento real
+    // salvo por CUÁNDO ocurre. Cualquier salto de cursor dentro de
+    // este margen desde el arranque se trata como reacomodo del
+    // sistema (se registra como nueva posición base, sin disparar
+    // salida) en vez de solo perdonar la primerísima llamada.
+    constexpr double STARTUP_MOVEMENT_GRACE_SECONDS = 1.0;
+
     struct AppState
     {
         bool exitRequested = false;
@@ -471,6 +482,8 @@ namespace
         bool mousePositionKnown = false;
         double lastMouseX = 0.0;
         double lastMouseY = 0.0;
+
+        double ignoreMovementUntil = 0.0;
     };
 
     void onKey(GLFWwindow* window, int, int, int action, int)
@@ -503,19 +516,23 @@ namespace
     {
         auto* state = static_cast<AppState*>(glfwGetWindowUserPointer(window));
 
-        // La primera llamada solo registra la posición inicial:
-        // algunos sistemas "mueven" el cursor al centro al
-        // entrar en pantalla completa y eso no debe contar como
-        // interacción del usuario.
-        if (!state->mousePositionKnown)
+        // Ver STARTUP_MOVEMENT_GRACE_SECONDS: cualquier salto
+        // dentro del margen desde el arranque (no solo la
+        // primerísima llamada) se toma como reacomodo del sistema,
+        // no como interacción real.
+        const bool withinStartupGrace =
+            glfwGetTime() < state->ignoreMovementUntil;
+
+        if (!state->mousePositionKnown || withinStartupGrace)
         {
             state->lastMouseX = x;
             state->lastMouseY = y;
             state->mousePositionKnown = true;
 
             logError(
-                "onCursorPos: primera posición registrada ("
-                + std::to_string(x) + ", " + std::to_string(y) + ")."
+                "onCursorPos: posición base (re)establecida ("
+                + std::to_string(x) + ", " + std::to_string(y) + ")"
+                + (withinStartupGrace ? " [margen de arranque]." : ".")
             );
 
             return;
@@ -656,6 +673,7 @@ int main(int argc, char** argv)
     // --------------------------------------------------------
 
     AppState state;
+    state.ignoreMovementUntil = glfwGetTime() + STARTUP_MOVEMENT_GRACE_SECONDS;
 
     glfwSetWindowUserPointer(window, &state);
     glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_HIDDEN);

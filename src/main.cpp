@@ -44,7 +44,7 @@ namespace
     // --------------------------------------------------------
 
     constexpr double TARGET_FRAME_SECONDS = 1.0 / 30.0;
-    constexpr double MIN_RENDER_SCALE = 0.35;
+    constexpr double MIN_RENDER_SCALE = 0.2;
 
     // --------------------------------------------------------
     // Detección de zonas planas
@@ -60,6 +60,16 @@ namespace
 
     constexpr double INTERESTING_THRESHOLD = 0.05;
     constexpr double BORING_TIME_LIMIT_SECONDS = 3.0;
+
+    // Mientras la zona esté aburrida, el zoom se acelera (mismo
+    // punto fijo, solo se atraviesa más rápido) para llegar antes
+    // a un nivel de profundidad con más detalle, en vez de
+    // resetear de inmediato a otro objetivo. Se suaviza para que
+    // el cambio de velocidad no se note como un salto, y vuelve a
+    // la velocidad normal en cuanto reaparece estructura. El
+    // reset por tiempo sigue existiendo como último recurso.
+    constexpr double BOREDOM_ZOOM_BOOST = 4.0;
+    constexpr double BOREDOM_BOOST_RAMP_PER_SECOND = 0.8;
 
     // --------------------------------------------------------
     // Cadena de waypoints por objetivo
@@ -81,12 +91,15 @@ namespace
     // caer por debajo, se pasa al siguiente punto de TARGETS.
     // --------------------------------------------------------
 
-    constexpr int WAYPOINT_CHAIN_LENGTH = 8;
+    constexpr int WAYPOINT_CHAIN_LENGTH = 12;
 
     struct Waypoint
     {
-        double x;
-        double y;
+        // En double-double: por debajo de ~1e-13 de escala, un
+        // double normal ya no distingue puntos vecinos entre sí
+        // (ver src/fractal/doubledouble.hpp).
+        DoubleDouble x;
+        DoubleDouble y;
 
         // Escala a partir de la cual conviene pasar al
         // siguiente eslabón (o, en el último, al siguiente
@@ -103,8 +116,8 @@ namespace
     // que solo tienen una coordenada verificada (sin secuencia
     // de refinamiento publicada), válida hasta minScale.
     constexpr std::array<Waypoint, WAYPOINT_CHAIN_LENGTH> singleWaypoint(
-        double x,
-        double y,
+        DoubleDouble x,
+        DoubleDouble y,
         double minScale
     )
     {
@@ -127,7 +140,7 @@ namespace
     // puntos ya muestra el conjunto completo, así que acercar el
     // zoom hacia el mismo punto todo el recorrido es lo que
     // produce el efecto de "zoom hacia un objeto".
-    constexpr std::array<Target, 9> TARGETS =
+    constexpr std::array<Target, 8> TARGETS =
     {{
         // Seahorse Valley — la coordenada más citada del
         // Mandelbrot (coincide con la secuencia de zoom del
@@ -135,25 +148,35 @@ namespace
         // suficiente para acercar hasta el límite práctico de
         // un double de 64 bits.
         Target{ singleWaypoint(
-            -0.743643887037151, 0.131825904205330, 1e-13
+            DoubleDouble(-0.743643887037151, 7.923796441900777e-18),
+            DoubleDouble(0.13182590420533,   3.245485645493318e-18),
+            1e-13
         ) },
 
         // Secuencia de zoom anidado dentro de Seahorse Valley,
         // hacia un conjunto de Julia incrustado ("EJS") — Mu-Ency
         // (mrob.com), Robert Munafo. Cada eslabón es la
         // coordenada que la fuente documenta como válida a partir
-        // de esa magnificación; el último ya está en el límite de
-        // precisión de un double, no del dato original (la fuente
-        // sigue afinándolo hasta 9.375e-17).
+        // de esa magnificación. Los últimos 4 eslabones (desde
+        // 6.0e-15) ya superan lo que un double normal puede
+        // representar (17 dígitos): están escritos en
+        // double-double (par hi/lo calculado con precisión
+        // decimal exacta, no a mano) para aprovechar esa
+        // precisión extra en vez de perderla al convertir a un
+        // solo double.
         Target{{{
-            { -0.74453892,         0.12172418,          1e-4    },
-            { -0.744539761,        0.121724001,         6.25e-6 },
-            { -0.7445398671,       0.1217237421,        3.906e-7},
-            { -0.74453985651,      0.12172377365,       3.072e-8},
-            { -0.7445398603558,    0.1217237736544,     9.6e-10 },
-            { -0.74453986035590,   0.12172377389443,    6.0e-11 },
-            { -0.744539860355905,  0.121723773894425,   7.5e-12 },
-            { -0.7445398603559061, 0.1217237738944253,  9.375e-13},
+            { DoubleDouble(-0.74453892,         -7.039773208816769e-18),  DoubleDouble(0.12172418,          -1.2671463878177747e-18), 1e-4     },
+            { DoubleDouble(-0.744539761,        -3.3371406971127724e-17), DoubleDouble(0.121724001,          1.6596715113337268e-18), 6.25e-6  },
+            { DoubleDouble(-0.7445398671,       -2.5379938506375767e-17), DoubleDouble(0.1217237421,        -4.1626520896898e-18),    3.906e-7 },
+            { DoubleDouble(-0.74453985651,      -1.3422047686617588e-17), DoubleDouble(0.12172377365,       -5.597249241873214e-18),  3.072e-8 },
+            { DoubleDouble(-0.7445398603558,    -1.6406836948590354e-18), DoubleDouble(0.1217237736544,      1.4491976116914884e-19), 9.6e-10  },
+            { DoubleDouble(-0.7445398603559,     2.9453835031745257e-17), DoubleDouble(0.12172377389443,     4.265565842160868e-18),  6.0e-11  },
+            { DoubleDouble(-0.744539860355905,   2.545744584494969e-17),  DoubleDouble(0.121723773894425,    2.691766553652997e-19),  7.5e-12  },
+            { DoubleDouble(-0.7445398603559061,  3.568047047010623e-17),  DoubleDouble(0.1217237738944253,  -5.042155116552749e-18),  9.375e-13},
+            { DoubleDouble(-0.7445398603559084, -2.387348027958069e-17),  DoubleDouble(0.12172377389442482,  4.680418156953238e-18),  6.0e-15  },
+            { DoubleDouble(-0.7445398603559084, -2.447348027958069e-17),  DoubleDouble(0.12172377389442482,  4.8804181569532374e-18), 7.5e-16  },
+            { DoubleDouble(-0.7445398603559084, -2.468348027958069e-17),  DoubleDouble(0.12172377389442482,  4.890418156953237e-18),  9.375e-17},
+            { DoubleDouble(-0.7445398603559084, -2.399348027958069e-17),  DoubleDouble(0.12172377389442482,  3.0904181569532373e-18), 1.172e-17},
         }}},
 
         // --------------------------------------------------
@@ -175,13 +198,17 @@ namespace
         // documenta magnificación. Panorámico.
         Target{ singleWaypoint(-1.25066, 0.02012, 0.1) },
 
-        // Punta de la antena occidental (R2F(1/2B1)S) — Mu-Ency
-        // (mrob.com), sección "tip refinement" (no "nucleus"). 16
-        // dígitos con magnificación documentada directamente por
-        // la fuente.
-        Target{ singleWaypoint(
-            -1.790327491999346, 0.0, 8.4e-13
-        ) },
+        // NOTA: hubo un objetivo aquí, la punta de la antena
+        // occidental (-1.790327491999346, 0.0), un punto de
+        // Misiurewicz sobre el eje real con magnificación
+        // documentada (8.4e-13) — la coordenada en sí era
+        // correcta. Se quitó porque, por el teorema de Tan Lei,
+        // la estructura local de un punto de Misiurewicz se
+        // parece al conjunto de Julia de ese punto, y los
+        // conjuntos de Julia cerca de puntas de antena sobre el
+        // eje real suelen ser dendritas delgadas (casi
+        // unidimensionales), no espirales 2D. A zoom profundo y
+        // sostenido eso se ve como una línea sin nada alrededor.
 
         // Triple Spiral Valley, R2.C(1/3) — Mu-Ency (mrob.com).
         // "Cusp" aquí es una región externa, no un punto exacto
@@ -401,6 +428,7 @@ int main(int argc, char** argv)
 
     double renderScale = 1.0;
     double boringSeconds = 0.0;
+    double zoomBoost = 1.0;
 
     // --------------------------------------------------------
     // Loop principal
@@ -423,7 +451,7 @@ int main(int argc, char** argv)
         // dos puntos sin estructura visible cerca.
         // --------------------------------------------
 
-        scale *= std::pow(ZOOM_SPEED_PER_SECOND, dt);
+        scale *= std::pow(ZOOM_SPEED_PER_SECOND, dt * zoomBoost);
 
         const double targetMinScale =
             TARGETS[visitOrder[visitPosition]]
@@ -442,6 +470,7 @@ int main(int argc, char** argv)
             scale = START_SCALE;
             renderScale = 1.0;
             boringSeconds = 0.0;
+            zoomBoost = 1.0;
         }
 
         // Eslabón activo de la cadena: el más profundo cuyo
@@ -459,8 +488,8 @@ int main(int argc, char** argv)
             }
         }
 
-        const double centerX = chain[activeWaypoint].x;
-        const double centerY = chain[activeWaypoint].y;
+        const DoubleDouble& centerX = chain[activeWaypoint].x;
+        const DoubleDouble& centerY = chain[activeWaypoint].y;
 
         // Cuanto más cerca del borde del fractal estamos, más
         // iteraciones hacen falta para conservar el detalle.
@@ -507,7 +536,20 @@ int main(int argc, char** argv)
 
         if (computeSeconds > TARGET_FRAME_SECONDS)
         {
-            renderScale = std::max(MIN_RENDER_SCALE, renderScale * 0.9);
+            // El costo por píxel escala aproximadamente con
+            // renderScale², así que corregimos con la raíz
+            // cuadrada de cuánto nos pasamos del presupuesto.
+            // Esto reacciona de una sola vez a un salto grande
+            // de costo (como entrar a double-double) en vez de
+            // tardar decenas de fotogramas en converger con un
+            // recorte fijo del 10%.
+            const double correction =
+                std::sqrt(TARGET_FRAME_SECONDS / computeSeconds);
+
+            renderScale = std::max(
+                MIN_RENDER_SCALE,
+                renderScale * std::min(0.9, correction)
+            );
         }
         else if (computeSeconds < TARGET_FRAME_SECONDS * 0.5)
         {
@@ -522,6 +564,21 @@ int main(int argc, char** argv)
         {
             boringSeconds = 0.0;
         }
+
+        // Acelera el zoom mientras la zona esté aburrida (mismo
+        // punto fijo, solo se atraviesa más rápido); vuelve a
+        // velocidad normal en cuanto reaparece estructura.
+        // Suavizado para que el cambio de velocidad no se note
+        // como un salto.
+        const double zoomBoostTarget =
+            (result.interestingFraction < INTERESTING_THRESHOLD)
+                ? BOREDOM_ZOOM_BOOST
+                : 1.0;
+
+        const double boostBlend =
+            1.0 - std::pow(1.0 - BOREDOM_BOOST_RAMP_PER_SECOND, dt);
+
+        zoomBoost += (zoomBoostTarget - zoomBoost) * boostBlend;
 
         renderer.updateTexture(renderWidth, renderHeight, result.pixels);
         renderer.render();

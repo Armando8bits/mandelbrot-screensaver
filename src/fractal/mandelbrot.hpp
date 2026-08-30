@@ -3,13 +3,19 @@
 #include <vector>
 #include <cstdint>
 
+#include "doubledouble.hpp"
+
 struct MandelbrotConfig
 {
     int width;
     int height;
 
-    double centerX;
-    double centerY;
+    // centerX/centerY en double-double: por debajo de ~1e-13 de
+    // escala, un double normal ya no distingue puntos vecinos.
+    // scale sigue siendo un double normal porque no sufre
+    // cancelación (es solo una magnitud, no una posición).
+    DoubleDouble centerX;
+    DoubleDouble centerY;
 
     double scale;
 

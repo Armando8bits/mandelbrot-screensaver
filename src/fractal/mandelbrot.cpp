@@ -20,6 +20,14 @@ namespace
         size_t interestingCount = 0;
     };
 
+    // Por debajo de esta escala, un double normal ya no distingue
+    // puntos vecinos entre sí (ver doubledouble.hpp) y hace falta
+    // pasar a double-double. Por encima, usar double-double sería
+    // ~5-10x más lento por píxel sin ninguna ganancia de
+    // precisión real, así que el camino rápido (double) se usa
+    // mientras alcance.
+    constexpr double EXTENDED_PRECISION_THRESHOLD = 1e-11;
+
     // Chequeo clásico de pertenencia a la cardioide principal y
     // al bulbo de período 2: son las dos regiones interiores
     // más grandes del conjunto, y sus puntos son justo los más
@@ -43,25 +51,37 @@ namespace
         return (x1 * x1 + y2) <= 0.0625;
     }
 
-    EscapeResult computeEscape(double x, double y, int maxIterations)
+    // Plantilla sobre el tipo de coordenada: instanciada con
+    // double da exactamente el mismo código (y velocidad) que la
+    // implementación original de un solo double; instanciada con
+    // DoubleDouble gana precisión a costa de más CPU por píxel.
+    // approx()/toDouble() (doubledouble.hpp) son la identidad
+    // para double, así que la instanciación con double no paga
+    // ninguna indirección extra.
+    template <typename Coord>
+    EscapeResult computeEscape(
+        const Coord& x,
+        const Coord& y,
+        int maxIterations
+    )
     {
-        if (isInsideMainBulbs(x, y))
+        if (isInsideMainBulbs(approx(x), approx(y)))
         {
             return EscapeResult{maxIterations, 0.0, 0.0};
         }
 
-        double zx = 0.0;
-        double zy = 0.0;
+        Coord zx(0.0);
+        Coord zy(0.0);
 
         int iteration = 0;
 
         while (
-            zx * zx + zy * zy <= 4.0 &&
+            approx(zx) * approx(zx) + approx(zy) * approx(zy) <= 4.0 &&
             iteration < maxIterations
         )
         {
-            const double newZx = zx * zx - zy * zy + x;
-            const double newZy = 2.0 * zx * zy + y;
+            const Coord newZx = zx * zx - zy * zy + x;
+            const Coord newZy = (zx * zy) * 2.0 + y;
 
             zx = newZx;
             zy = newZy;
@@ -69,7 +89,7 @@ namespace
             ++iteration;
         }
 
-        return EscapeResult{iteration, zx, zy};
+        return EscapeResult{iteration, toDouble(zx), toDouble(zy)};
     }
 
     // "Escape suavizado" clásico: en vez del conteo entero de
@@ -99,8 +119,11 @@ namespace
         );
     }
 
+    template <typename Coord>
     void generateRows(
         const MandelbrotConfig& config,
+        const Coord& centerX,
+        const Coord& centerY,
         int rowStart,
         int rowEnd,
         std::vector<uint8_t>& pixels,
@@ -114,30 +137,28 @@ namespace
             static_cast<double>(width) /
             static_cast<double>(height);
 
-        const double xMin =
-            config.centerX - config.scale * aspectRatio;
+        const Coord xMin = centerX - config.scale * aspectRatio;
+        const Coord xMax = centerX + config.scale * aspectRatio;
+        const Coord yMin = centerY - config.scale;
+        const Coord yMax = centerY + config.scale;
 
-        const double xMax =
-            config.centerX + config.scale * aspectRatio;
+        const Coord xRange = xMax - xMin;
+        const Coord yRange = yMax - yMin;
 
-        const double yMin =
-            config.centerY - config.scale;
-
-        const double yMax =
-            config.centerY + config.scale;
-
-        const double dx = (xMax - xMin) / width;
-        const double dy = (yMax - yMin) / height;
+        const Coord dx = xRange * (1.0 / width);
+        const Coord dy = yRange * (1.0 / height);
 
         size_t localInterestingCount = 0;
 
         for (int py = rowStart; py < rowEnd; ++py)
         {
-            const double y = yMin + (static_cast<double>(py) / height) * (yMax - yMin);
+            const Coord y =
+                yMin + yRange * (static_cast<double>(py) / height);
 
             for (int px = 0; px < width; ++px)
             {
-                const double x = xMin + (static_cast<double>(px) / width) * (xMax - xMin);
+                const Coord x =
+                    xMin + xRange * (static_cast<double>(px) / width);
 
                 const EscapeResult centerEscape = computeEscape(x, y, config.maxIterations);
 
@@ -209,6 +230,63 @@ namespace
 
         stats.interestingCount = localInterestingCount;
     }
+
+    // Reparte las filas entre hilos y espera a que terminen.
+    // Templada sobre Coord para no duplicar la lógica de hilos
+    // entre el camino rápido (double) y el de precisión extendida
+    // (DoubleDouble).
+    template <typename Coord>
+    void runGeneration(
+        const MandelbrotConfig& config,
+        const Coord& centerX,
+        const Coord& centerY,
+        unsigned int threadCount,
+        std::vector<uint8_t>& pixels,
+        std::vector<PartialStats>& partials
+    )
+    {
+        if (threadCount <= 1)
+        {
+            generateRows<Coord>(
+                config, centerX, centerY, 0, config.height, pixels, partials[0]
+            );
+            return;
+        }
+
+        std::vector<std::thread> workers;
+        workers.reserve(threadCount);
+
+        const int rowsPerThread = config.height / static_cast<int>(threadCount);
+
+        int rowStart = 0;
+
+        for (unsigned int i = 0; i < threadCount; ++i)
+        {
+            const bool isLast = (i == threadCount - 1);
+
+            const int rowEnd = isLast
+                ? config.height
+                : rowStart + rowsPerThread;
+
+            workers.emplace_back(
+                generateRows<Coord>,
+                std::cref(config),
+                std::cref(centerX),
+                std::cref(centerY),
+                rowStart,
+                rowEnd,
+                std::ref(pixels),
+                std::ref(partials[i])
+            );
+
+            rowStart = rowEnd;
+        }
+
+        for (auto& worker : workers)
+        {
+            worker.join();
+        }
+    }
 }
 
 
@@ -235,43 +313,19 @@ MandelbrotResult generateMandelbrot(
 
     std::vector<PartialStats> partials(threadCount);
 
-    if (threadCount <= 1)
+    if (config.scale < EXTENDED_PRECISION_THRESHOLD)
     {
-        generateRows(config, 0, config.height, pixels, partials[0]);
+        runGeneration<DoubleDouble>(
+            config, config.centerX, config.centerY,
+            threadCount, pixels, partials
+        );
     }
     else
     {
-        std::vector<std::thread> workers;
-        workers.reserve(threadCount);
-
-        const int rowsPerThread = config.height / static_cast<int>(threadCount);
-
-        int rowStart = 0;
-
-        for (unsigned int i = 0; i < threadCount; ++i)
-        {
-            const bool isLast = (i == threadCount - 1);
-
-            const int rowEnd = isLast
-                ? config.height
-                : rowStart + rowsPerThread;
-
-            workers.emplace_back(
-                generateRows,
-                std::cref(config),
-                rowStart,
-                rowEnd,
-                std::ref(pixels),
-                std::ref(partials[i])
-            );
-
-            rowStart = rowEnd;
-        }
-
-        for (auto& worker : workers)
-        {
-            worker.join();
-        }
+        runGeneration<double>(
+            config, approx(config.centerX), approx(config.centerY),
+            threadCount, pixels, partials
+        );
     }
 
     size_t totalInteresting = 0;

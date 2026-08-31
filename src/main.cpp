@@ -139,10 +139,12 @@ namespace
     // medida que el zoom se acerca al límite de precisión
     // verificado de un eslabón, se pasa al siguiente, que ya
     // viene confirmado por la fuente en vez de calculado en
-    // tiempo real. Como eslabones consecutivos difieren solo en
-    // los últimos dígitos decimales —mucho menos que la escala
-    // a la que se activan—, el cambio de coordenada es
-    // imperceptible: no hay salto, solo más precisión.
+    // tiempo real. Eslabones consecutivos difieren solo en los
+    // últimos dígitos decimales, pero esa diferencia —chica en
+    // términos absolutos— sigue siendo grande respecto al scale
+    // ya alcanzado al momento del cambio: sin disimularlo, se
+    // nota como una corrección brusca de cámara en el eje X o Y
+    // (ver WAYPOINT_TRANSITION_DURATION_SECONDS más abajo).
     //
     // El threshold del ÚLTIMO eslabón de cada objetivo funciona
     // además como el límite de zoom seguro de ese objetivo: al
@@ -150,6 +152,17 @@ namespace
     // --------------------------------------------------------
 
     constexpr int WAYPOINT_CHAIN_LENGTH = 12;
+
+    // Al cambiar de eslabón dentro de la misma cadena, el centro
+    // usado para renderizar se interpola gradualmente desde el
+    // punto que se estaba mostrando hacia el nuevo eslabón a lo
+    // largo de este tiempo, en vez de saltar de golpe a la nueva
+    // coordenada (ver displayedCenterX/Y más abajo). No hace falta
+    // combinarlo con un crossfade de textura como en el cambio de
+    // objetivo (TRANSITION_DURATION_SECONDS): el corrimiento es lo
+    // bastante chico como para que interpolar solo la posición ya
+    // alcance a disimularlo.
+    constexpr double WAYPOINT_TRANSITION_DURATION_SECONDS = 2.0;
 
     // --------------------------------------------------------
     // Transición visual entre objetivos
@@ -823,6 +836,23 @@ int main(int argc, char** argv)
     // se puede mostrar una vista menos acercada que la anterior.
     double displayedScale = START_SCALE;
 
+    // Centro que en verdad se usa para renderizar, resultado de
+    // interpolar gradualmente entre eslabones de la cadena de
+    // waypoints (ver WAYPOINT_TRANSITION_DURATION_SECONDS). Arranca
+    // ya en el primer eslabón del primer objetivo, igual que
+    // initialConfig más arriba.
+    DoubleDouble displayedCenterX = TARGETS[visitOrder[0]].chain[0].x;
+    DoubleDouble displayedCenterY = TARGETS[visitOrder[0]].chain[0].y;
+
+    int lastActiveWaypoint = 0;
+    DoubleDouble waypointTransitionFromX = displayedCenterX;
+    DoubleDouble waypointTransitionFromY = displayedCenterY;
+
+    // Arranca "completa" (sin transición pendiente): el primer
+    // fotograma ya debe mostrar el eslabón 0 directamente, no
+    // interpolar hacia él.
+    double waypointTransitionElapsed = WAYPOINT_TRANSITION_DURATION_SECONDS;
+
     FractalWorker worker;
     worker.start();
 
@@ -892,6 +922,17 @@ int main(int argc, char** argv)
             lastFrameScale = scale;
             displayedScale = scale;
             targetElapsedSeconds = 0.0;
+
+            // El objetivo nuevo ya tiene su propio crossfade de
+            // textura (transitionBlend): no hace falta además
+            // interpolar el centro, alcanza con aterrizar
+            // directamente en su primer eslabón.
+            lastActiveWaypoint = 0;
+            displayedCenterX = TARGETS[visitOrder[visitPosition]].chain[0].x;
+            displayedCenterY = TARGETS[visitOrder[visitPosition]].chain[0].y;
+            waypointTransitionFromX = displayedCenterX;
+            waypointTransitionFromY = displayedCenterY;
+            waypointTransitionElapsed = WAYPOINT_TRANSITION_DURATION_SECONDS;
         }
 
         // Eslabón activo de la cadena: el más profundo cuyo
@@ -909,8 +950,34 @@ int main(int argc, char** argv)
             }
         }
 
-        const DoubleDouble& centerX = chain[activeWaypoint].x;
-        const DoubleDouble& centerY = chain[activeWaypoint].y;
+        // Si el eslabón activo cambió desde el fotograma anterior,
+        // arranca una nueva transición desde el centro que se
+        // estaba mostrando en verdad (no necesariamente el eslabón
+        // anterior: podría estar todavía a mitad de camino de una
+        // transición previa) hacia el nuevo eslabón.
+        if (activeWaypoint != lastActiveWaypoint)
+        {
+            waypointTransitionFromX = displayedCenterX;
+            waypointTransitionFromY = displayedCenterY;
+            waypointTransitionElapsed = 0.0;
+            lastActiveWaypoint = activeWaypoint;
+        }
+        else
+        {
+            waypointTransitionElapsed += dt;
+        }
+
+        const double waypointBlend = std::clamp(
+            waypointTransitionElapsed / WAYPOINT_TRANSITION_DURATION_SECONDS, 0.0, 1.0
+        );
+
+        displayedCenterX = waypointTransitionFromX
+            + (chain[activeWaypoint].x - waypointTransitionFromX) * waypointBlend;
+        displayedCenterY = waypointTransitionFromY
+            + (chain[activeWaypoint].y - waypointTransitionFromY) * waypointBlend;
+
+        const DoubleDouble& centerX = displayedCenterX;
+        const DoubleDouble& centerY = displayedCenterY;
 
         // Cuanto más cerca del borde del fractal estamos, más
         // iteraciones hacen falta para conservar el detalle.

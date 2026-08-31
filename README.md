@@ -2,6 +2,30 @@
 
 Protector de pantalla de zoom infinito sobre el conjunto de Mandelbrot, en C++ con OpenGL/GLFW.
 
+## Compilar y ejecutar
+
+Después de cualquier cambio en `src/`, para volver a compilar hace falta el compilador de MSVC cargado en el entorno (si no, `cl.exe` no encuentra ni los headers estándar). La forma más simple es abrir **"x64 Native Tools Command Prompt for VS 18"** desde el menú de Windows y correr, parado en `c/`:
+
+```
+cmake --build build
+```
+
+Desde una terminal normal (sin ese entorno cargado), cargar `vcvars64.bat` primero en el mismo comando:
+
+```
+"C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" && cmake --build build
+```
+
+(La ruta de `vcvars64.bat` depende de la edición de Visual Studio instalada — puede ser `Community`, `Professional` o `Enterprise` en vez de `Enterprise`, y el número de versión puede no ser `18`.)
+
+Si `build/` no existe todavía (primera vez, o se borró), configurar antes con `cmake -B build` — eso descarga GLFW/GLEW vía `FetchContent`, así que necesita conexión a internet la primera vez.
+
+Para ejecutarlo:
+
+```
+build\FractalScreensaver.exe
+```
+
 ## Coordenadas del fractal
 
 Los puntos de interés en `src/main.cpp` (arreglo `TARGETS`) no fueron escritos de memoria: se tomaron de fuentes públicas verificables, para evitar que una coordenada imprecisa desvíe la cámara hacia una zona sin estructura al hacer zoom profundo. Cada objetivo es en realidad una **cadena de waypoints** (`chain`): a medida que el zoom se acerca al límite de precisión verificado de una coordenada, se pasa a la siguiente, ya confirmada por la misma fuente para ese mismo lugar (no calculada ni adivinada). El umbral (`threshold`) del último eslabón de cada objetivo es, además, el límite de zoom seguro: al caer por debajo, se pasa al siguiente punto de `TARGETS`.

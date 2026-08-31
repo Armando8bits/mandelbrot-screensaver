@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -33,7 +34,85 @@ namespace
         // contexto síncrono, donde sí se puede atrapar normalmente.
         bool failed = false;
         std::string errorMessage;
+
+        // Rango de recuentos de iteraciones entre los píxeles
+        // "interesantes" (de borde) que le tocaron a este hilo — se
+        // combina entre todos los hilos para normalizar el color de
+        // todo el fotograma a su propio rango real (ver
+        // HUE_CYCLES_PER_FRAME en palette.hpp) en vez de a una
+        // fórmula absoluta que se aplana en zoom profundo.
+        double minInterestingSmooth = std::numeric_limits<double>::infinity();
+        double maxInterestingSmooth = -std::numeric_limits<double>::infinity();
     };
+
+    // Marca un píxel interior en el buffer intermedio de
+    // smoothIterations (ver generateRows/generatePerturbationRows):
+    // ninguna smoothIterations real es negativa, así que es un
+    // valor seguro para distinguir "esto es del conjunto, negro
+    // sólido" de "esto escapó, hay que colorearlo" en la segunda
+    // pasada (ver colorizeBuffer).
+    constexpr double INTERIOR_SENTINEL = -1.0;
+
+    // Qué tan aferrado queda el rango de color [min,max] al de
+    // fotogramas anteriores en vez de saltar al rango crudo de cada
+    // fotograma. Sin esto, un encuadre levemente distinto entre un
+    // fotograma y el siguiente podía mover el rango descubierto lo
+    // suficiente como para que el mismo punto del fractal cambiara
+    // de color sin que nada haya cambiado ahí — se veía como un
+    // parpadeo de color en vez de una transición pareja que se
+    // camufla como parte del propio zoom. Más cerca de 1.0 suaviza
+    // más (pero tarda más en reaccionar a un objetivo nuevo).
+    constexpr double COLOR_RANGE_SMOOTHING = 0.9;
+
+    // Único llamador de generateMandelbrot en todo el proceso: el
+    // hilo de fondo (ver FractalWorker en main.cpp), siempre de a
+    // un fotograma por vez, nunca dos al mismo tiempo — la única
+    // excepción es el primer fotograma síncrono antes de arrancar
+    // ese hilo, y std::thread garantiza que esa escritura queda
+    // visible para el hilo nuevo. Por eso este estado puede vivir
+    // acá como variables de archivo en vez de tener que viajar por
+    // MandelbrotConfig/MandelbrotResult de un lado a otro.
+    double smoothedMinInteresting = std::numeric_limits<double>::quiet_NaN();
+    double smoothedMaxInteresting = std::numeric_limits<double>::quiet_NaN();
+    double lastColorRangeScale = -1.0;
+
+    // Actualiza (y devuelve) el rango de color suavizado a partir
+    // del rango crudo de este fotograma. Un scale mayor al del
+    // último fotograma solo puede pasar al reiniciar hacia un
+    // objetivo nuevo (scale siempre decrece dentro del mismo
+    // objetivo): en ese caso no tiene sentido arrastrar el rango
+    // del objetivo anterior, así que se reinicia en vez de
+    // suavizar.
+    void updateColorRange(double scale, double rawMin, double rawMax, double& outMin, double& outMax)
+    {
+        const bool isNewTarget = scale > lastColorRangeScale;
+        const bool hasValidRawRange = rawMax > rawMin;
+
+        if (hasValidRawRange)
+        {
+            if (isNewTarget || std::isnan(smoothedMinInteresting))
+            {
+                smoothedMinInteresting = rawMin;
+                smoothedMaxInteresting = rawMax;
+            }
+            else
+            {
+                smoothedMinInteresting =
+                    COLOR_RANGE_SMOOTHING * smoothedMinInteresting + (1.0 - COLOR_RANGE_SMOOTHING) * rawMin;
+                smoothedMaxInteresting =
+                    COLOR_RANGE_SMOOTHING * smoothedMaxInteresting + (1.0 - COLOR_RANGE_SMOOTHING) * rawMax;
+            }
+        }
+        // Si este fotograma no tuvo píxeles "interesantes" válidos,
+        // se mantiene el rango suavizado anterior tal cual (podría
+        // seguir siendo NaN si nunca hubo ninguno todavía;
+        // resolveHuePhase ya maneja ese caso devolviendo fase 0).
+
+        lastColorRangeScale = scale;
+
+        outMin = smoothedMinInteresting;
+        outMax = smoothedMaxInteresting;
+    }
 
     // Por debajo de esta escala, un double normal ya no distingue
     // puntos vecinos entre sí (ver doubledouble.hpp) y hace falta
@@ -245,11 +324,24 @@ namespace
         bool needsFallback;
     };
 
+    // allowFallback indica si quien llama todavía tiene presupuesto
+    // para corregir un glitch con computeEscapeBigFloatFallback. Si
+    // es false, esta función NUNCA devuelve un resultado a mitad de
+    // resolver (ver más abajo): un glitch sin corrección después
+    // tiene magnitud casi cero, y alimentar eso a
+    // computeSmoothIterations() calcula log() de un valor inválido
+    // — el resultado (NaN) se ve como una mancha negra al castear a
+    // color. Sin presupuesto, se ignora la señal de glitch y se
+    // sigue iterando (perdiendo algo de precisión puntual, nunca
+    // corrompiendo el color), y si se acaba la órbita de referencia
+    // sin resolver el píxel, se lo da por interior en vez de
+    // devolver un punto "escapado" con datos basura.
     PerturbationResult computeEscapePerturbation(
         double dcReal,
         double dcImag,
         const ReferenceOrbit& orbit,
-        int maxIterations
+        int maxIterations,
+        bool allowFallback
     )
     {
         double zr = 0.0;
@@ -292,9 +384,39 @@ namespace
             if (n >= refLength)
             {
                 // La referencia se acabó (escapó antes que este
-                // píxel) sin que este píxel se resolviera todavía:
-                // no hay con qué seguir, hace falta recalcularlo
-                // directo en precisión completa.
+                // píxel) sin que este píxel se resolviera todavía.
+                // Antes de rendirse: el último valor de referencia
+                // disponible (zr,zi, todavía el de la última vuelta
+                // válida) ya tiene magnitud mayor a 2 —es justo por
+                // eso que la referencia paró ahí—, así que un paso
+                // más de z→z²+c solo puede alejarlo más del origen.
+                // Usarlo como aproximación para EStE píxel es válido
+                // mientras dz siga siendo chico (la premisa de toda
+                // la perturbación): si con eso ya da por escapado,
+                // es un resultado real, no hace falta ni fallback ni
+                // darlo por interior. Antes esto se resolvía siempre
+                // como interior (negro), pintando de negro zonas que
+                // en realidad ya habían escapado y debían mostrar
+                // color.
+                const double proxyReal = zr + dzReal;
+                const double proxyImag = zi + dzImag;
+
+                if (proxyReal * proxyReal + proxyImag * proxyImag > 4.0)
+                {
+                    return PerturbationResult{ EscapeResult{n + 1, proxyReal, proxyImag}, false };
+                }
+
+                // Con la aproximación tampoco alcanza a confirmar
+                // que escapó: hace falta precisión completa para
+                // saber qué pasa de verdad. Sin presupuesto para
+                // eso, se lo da por interior (negro sólido, un
+                // resultado seguro) en vez de devolver un punto
+                // "escapado" con zx=zy=0 que rompería el color.
+                if (!allowFallback)
+                {
+                    return PerturbationResult{ EscapeResult{maxIterations, 0.0, 0.0}, false };
+                }
+
                 return PerturbationResult{ EscapeResult{n, 0.0, 0.0}, true };
             }
 
@@ -307,7 +429,7 @@ namespace
             const double actualMagSq = actualReal * actualReal + actualImag * actualImag;
             const double dzMagSq = dzReal * dzReal + dzImag * dzImag;
 
-            if (dzMagSq > 0.0 && actualMagSq < dzMagSq * GLITCH_MAGNITUDE_RATIO)
+            if (allowFallback && dzMagSq > 0.0 && actualMagSq < dzMagSq * GLITCH_MAGNITUDE_RATIO)
             {
                 return PerturbationResult{ EscapeResult{n + 1, actualReal, actualImag}, true };
             }
@@ -408,7 +530,7 @@ namespace
         const Coord& centerY,
         int rowStart,
         int rowEnd,
-        std::vector<uint8_t>& pixels,
+        std::vector<double>& smoothBuffer,
         PartialStats& stats,
         const std::atomic<bool>* cancelFlag
     )
@@ -470,68 +592,64 @@ namespace
                 const bool isNearBoundary =
                     centerEscape.iteration >= 4 && !centerInterior;
 
-                uint8_t r = 0;
-                uint8_t g = 0;
-                uint8_t b = 0;
+                const int index = py * width + px;
 
-                // Si centerInterior, el píxel queda en negro
-                // sólido (r,g,b ya inicializados en 0): es el
-                // único caso sin ambigüedad de "esto es del
-                // conjunto". Todo lo demás pasa por la paleta.
-                if (!centerInterior)
+                // Si centerInterior, el buffer queda en el
+                // centinela (negro sólido en la segunda pasada): es
+                // el único caso sin ambigüedad de "esto es del
+                // conjunto". Todo lo demás se resuelve con la
+                // paleta recién en colorizeBuffer, una vez que se
+                // conoce el rango real de todo el fotograma.
+                if (centerInterior)
                 {
-                    double smoothSum = computeSmoothIterations(centerEscape);
-
-                    if (isNearBoundary)
-                    {
-                        // El supersampleo es el gasto que primero se
-                        // sacrifica bajo presión de rendimiento (ver
-                        // allowSupersampling en mandelbrot.hpp): estos
-                        // píxeles ya son los más caros de calcular
-                        // (maxIterations alto, posiblemente double-double),
-                        // y pagar 4x ese costo justo cuando el
-                        // presupuesto ya está exigido es lo que puede
-                        // hacer que un solo fotograma tarde varios
-                        // segundos.
-                        if (config.allowSupersampling)
-                        {
-                            static constexpr double OFFSETS[3][2] =
-                            {
-                                {0.5, 0.0},
-                                {0.0, 0.5},
-                                {0.5, 0.5}
-                            };
-
-                            for (const auto& offset : OFFSETS)
-                            {
-                                const EscapeResult sample = computeEscape(
-                                    x + dx * offset[0],
-                                    y + dy * offset[1],
-                                    config.maxIterations
-                                );
-
-                                smoothSum += isInterior(sample, config.maxIterations)
-                                    ? static_cast<double>(config.maxIterations)
-                                    : computeSmoothIterations(sample);
-                            }
-
-                            smoothSum *= 0.25;
-                        }
-
-                        ++localInterestingCount;
-                    }
-
-                    const PaletteColor color = resolveEscapeColor(smoothSum);
-                    r = color.r;
-                    g = color.g;
-                    b = color.b;
+                    smoothBuffer[index] = INTERIOR_SENTINEL;
+                    continue;
                 }
 
-                const int index = (py * width + px) * 3;
+                double smoothSum = computeSmoothIterations(centerEscape);
 
-                pixels[index + 0] = r;
-                pixels[index + 1] = g;
-                pixels[index + 2] = b;
+                if (isNearBoundary)
+                {
+                    // El supersampleo es el gasto que primero se
+                    // sacrifica bajo presión de rendimiento (ver
+                    // allowSupersampling en mandelbrot.hpp): estos
+                    // píxeles ya son los más caros de calcular
+                    // (maxIterations alto, posiblemente double-double),
+                    // y pagar 4x ese costo justo cuando el
+                    // presupuesto ya está exigido es lo que puede
+                    // hacer que un solo fotograma tarde varios
+                    // segundos.
+                    if (config.allowSupersampling)
+                    {
+                        static constexpr double OFFSETS[3][2] =
+                        {
+                            {0.5, 0.0},
+                            {0.0, 0.5},
+                            {0.5, 0.5}
+                        };
+
+                        for (const auto& offset : OFFSETS)
+                        {
+                            const EscapeResult sample = computeEscape(
+                                x + dx * offset[0],
+                                y + dy * offset[1],
+                                config.maxIterations
+                            );
+
+                            smoothSum += isInterior(sample, config.maxIterations)
+                                ? static_cast<double>(config.maxIterations)
+                                : computeSmoothIterations(sample);
+                        }
+
+                        smoothSum *= 0.25;
+                    }
+
+                    ++localInterestingCount;
+                    stats.minInterestingSmooth = std::min(stats.minInterestingSmooth, smoothSum);
+                    stats.maxInterestingSmooth = std::max(stats.maxInterestingSmooth, smoothSum);
+                }
+
+                smoothBuffer[index] = smoothSum;
             }
         }
 
@@ -554,7 +672,7 @@ namespace
         const ReferenceOrbit& orbit,
         int rowStart,
         int rowEnd,
-        std::vector<uint8_t>& pixels,
+        std::vector<double>& smoothBuffer,
         PartialStats& stats,
         const std::atomic<bool>* cancelFlag
     )
@@ -590,13 +708,20 @@ namespace
 
         const auto resolvePixel = [&](double dcReal, double dcImag) -> EscapeResult
         {
-            const PerturbationResult result =
-                computeEscapePerturbation(dcReal, dcImag, orbit, config.maxIterations);
+            const bool allowFallback = fallbackBudget > 0;
 
-            if (result.needsFallback && fallbackBudget > 0)
+            const PerturbationResult result = computeEscapePerturbation(
+                dcReal, dcImag, orbit, config.maxIterations, allowFallback
+            );
+
+            // result.needsFallback solo puede ser true si
+            // allowFallback ya era true (ver el parámetro en
+            // computeEscapePerturbation): nunca vamos a encontrarnos
+            // acá con presupuesto agotado y un resultado que
+            // necesite corrección.
+            if (result.needsFallback)
             {
                 --fallbackBudget;
-
                 return computeEscapeBigFloatFallback(centerX, centerY, dcReal, dcImag, config.maxIterations);
             }
 
@@ -626,54 +751,48 @@ namespace
                 const bool isNearBoundary =
                     centerEscape.iteration >= 4 && !centerInterior;
 
-                uint8_t r = 0;
-                uint8_t g = 0;
-                uint8_t b = 0;
+                const int index = py * width + px;
 
-                if (!centerInterior)
+                if (centerInterior)
                 {
-                    double smoothSum = computeSmoothIterations(centerEscape);
-
-                    if (isNearBoundary)
-                    {
-                        if (config.allowSupersampling)
-                        {
-                            static constexpr double OFFSETS[3][2] =
-                            {
-                                {0.5, 0.0},
-                                {0.0, 0.5},
-                                {0.5, 0.5}
-                            };
-
-                            for (const auto& offset : OFFSETS)
-                            {
-                                const EscapeResult sample = resolvePixel(
-                                    dcReal + dxStep * offset[0],
-                                    dcImag + dyStep * offset[1]
-                                );
-
-                                smoothSum += isInterior(sample, config.maxIterations)
-                                    ? static_cast<double>(config.maxIterations)
-                                    : computeSmoothIterations(sample);
-                            }
-
-                            smoothSum *= 0.25;
-                        }
-
-                        ++localInterestingCount;
-                    }
-
-                    const PaletteColor color = resolveEscapeColor(smoothSum);
-                    r = color.r;
-                    g = color.g;
-                    b = color.b;
+                    smoothBuffer[index] = INTERIOR_SENTINEL;
+                    continue;
                 }
 
-                const int index = (py * width + px) * 3;
+                double smoothSum = computeSmoothIterations(centerEscape);
 
-                pixels[index + 0] = r;
-                pixels[index + 1] = g;
-                pixels[index + 2] = b;
+                if (isNearBoundary)
+                {
+                    if (config.allowSupersampling)
+                    {
+                        static constexpr double OFFSETS[3][2] =
+                        {
+                            {0.5, 0.0},
+                            {0.0, 0.5},
+                            {0.5, 0.5}
+                        };
+
+                        for (const auto& offset : OFFSETS)
+                        {
+                            const EscapeResult sample = resolvePixel(
+                                dcReal + dxStep * offset[0],
+                                dcImag + dyStep * offset[1]
+                            );
+
+                            smoothSum += isInterior(sample, config.maxIterations)
+                                ? static_cast<double>(config.maxIterations)
+                                : computeSmoothIterations(sample);
+                        }
+
+                        smoothSum *= 0.25;
+                    }
+
+                    ++localInterestingCount;
+                    stats.minInterestingSmooth = std::min(stats.minInterestingSmooth, smoothSum);
+                    stats.maxInterestingSmooth = std::max(stats.maxInterestingSmooth, smoothSum);
+                }
+
+                smoothBuffer[index] = smoothSum;
             }
         }
 
@@ -690,7 +809,7 @@ namespace
         const BigFloat& centerY,
         const ReferenceOrbit& orbit,
         unsigned int threadCount,
-        std::vector<uint8_t>& pixels,
+        std::vector<double>& smoothBuffer,
         std::vector<PartialStats>& partials,
         const std::atomic<bool>* cancelFlag
     )
@@ -698,7 +817,7 @@ namespace
         if (threadCount <= 1)
         {
             generatePerturbationRows(
-                config, centerX, centerY, orbit, 0, config.height, pixels, partials[0], cancelFlag
+                config, centerX, centerY, orbit, 0, config.height, smoothBuffer, partials[0], cancelFlag
             );
             return;
         }
@@ -722,13 +841,13 @@ namespace
             // excepción acá adentro sin capturar mataría todo el
             // proceso vía std::terminate.
             workers.emplace_back(
-                [&config, &centerX, &centerY, &orbit, rowStart, rowEnd, &pixels, &partials, i, cancelFlag]()
+                [&config, &centerX, &centerY, &orbit, rowStart, rowEnd, &smoothBuffer, &partials, i, cancelFlag]()
                 {
                     try
                     {
                         generatePerturbationRows(
                             config, centerX, centerY, orbit, rowStart, rowEnd,
-                            pixels, partials[i], cancelFlag
+                            smoothBuffer, partials[i], cancelFlag
                         );
                     }
                     catch (const std::exception& e)
@@ -763,7 +882,7 @@ namespace
         const Coord& centerX,
         const Coord& centerY,
         unsigned int threadCount,
-        std::vector<uint8_t>& pixels,
+        std::vector<double>& smoothBuffer,
         std::vector<PartialStats>& partials,
         const std::atomic<bool>* cancelFlag
     )
@@ -771,7 +890,7 @@ namespace
         if (threadCount <= 1)
         {
             generateRows<Coord>(
-                config, centerX, centerY, 0, config.height, pixels, partials[0], cancelFlag
+                config, centerX, centerY, 0, config.height, smoothBuffer, partials[0], cancelFlag
             );
             return;
         }
@@ -799,13 +918,13 @@ namespace
             // para relanzarla ya en el hilo que llamó a
             // generateMandelbrot, donde sí se puede atrapar.
             workers.emplace_back(
-                [&config, &centerX, &centerY, rowStart, rowEnd, &pixels, &partials, i, cancelFlag]()
+                [&config, &centerX, &centerY, rowStart, rowEnd, &smoothBuffer, &partials, i, cancelFlag]()
                 {
                     try
                     {
                         generateRows<Coord>(
                             config, centerX, centerY, rowStart, rowEnd,
-                            pixels, partials[i], cancelFlag
+                            smoothBuffer, partials[i], cancelFlag
                         );
                     }
                     catch (const std::exception& e)
@@ -829,6 +948,47 @@ namespace
             worker.join();
         }
     }
+
+    // Segunda pasada, de vuelta en un solo hilo (barata: solo
+    // interpola colores ya calculados, no vuelve a iterar el
+    // fractal): convierte el buffer intermedio de
+    // smoothIterations a los píxeles RGB finales, ya con el rango
+    // [minInteresting, maxInteresting] de TODO el fotograma
+    // conocido (ver HUE_CYCLES_PER_FRAME en palette.hpp). Separar
+    // el color del cálculo del escape es lo que permite normalizar
+    // al rango real de cada fotograma en vez de a una fórmula
+    // absoluta que se aplana en zoom profundo.
+    void colorizeBuffer(
+        const std::vector<double>& smoothBuffer,
+        double minInteresting,
+        double maxInteresting,
+        std::vector<uint8_t>& pixels
+    )
+    {
+        const size_t pixelCount = smoothBuffer.size();
+
+        for (size_t i = 0; i < pixelCount; ++i)
+        {
+            const double smoothSum = smoothBuffer[i];
+            const size_t base = i * 3;
+
+            if (smoothSum == INTERIOR_SENTINEL)
+            {
+                pixels[base + 0] = 0;
+                pixels[base + 1] = 0;
+                pixels[base + 2] = 0;
+                continue;
+            }
+
+            const double brightness = resolveBrightness(smoothSum);
+            const double phase = resolveHuePhase(smoothSum, minInteresting, maxInteresting);
+            const PaletteColor color = resolveColorFromPhase(phase, brightness);
+
+            pixels[base + 0] = color.r;
+            pixels[base + 1] = color.g;
+            pixels[base + 2] = color.b;
+        }
+    }
 }
 
 
@@ -837,9 +997,14 @@ MandelbrotResult generateMandelbrot(
     const std::atomic<bool>* cancelFlag
 )
 {
-    std::vector<uint8_t> pixels(
-        static_cast<size_t>(config.width) * config.height * 3
-    );
+    const size_t pixelCount =
+        static_cast<size_t>(config.width) * config.height;
+
+    // Buffer intermedio: guarda smoothIterations por píxel (o
+    // INTERIOR_SENTINEL) durante el cálculo, antes de saber el
+    // rango real de la escena — ver colorizeBuffer más abajo.
+    std::vector<double> smoothBuffer(pixelCount);
+    std::vector<uint8_t> pixels(pixelCount * 3);
 
     // --------------------------------------------------------
     // El cálculo por píxel es independiente, así que repartimos
@@ -874,14 +1039,14 @@ MandelbrotResult generateMandelbrot(
 
         runPerturbationGeneration(
             config, centerX, centerY, orbit,
-            threadCount, pixels, partials, cancelFlag
+            threadCount, smoothBuffer, partials, cancelFlag
         );
     }
     else
     {
         runGeneration<double>(
             config, approx(config.centerX), approx(config.centerY),
-            threadCount, pixels, partials, cancelFlag
+            threadCount, smoothBuffer, partials, cancelFlag
         );
     }
 
@@ -899,11 +1064,22 @@ MandelbrotResult generateMandelbrot(
     }
 
     size_t totalInteresting = 0;
+    double rawMinInteresting = std::numeric_limits<double>::infinity();
+    double rawMaxInteresting = -std::numeric_limits<double>::infinity();
 
     for (const auto& partial : partials)
     {
         totalInteresting += partial.interestingCount;
+        rawMinInteresting = std::min(rawMinInteresting, partial.minInterestingSmooth);
+        rawMaxInteresting = std::max(rawMaxInteresting, partial.maxInterestingSmooth);
     }
+
+    double minInteresting = 0.0;
+    double maxInteresting = 0.0;
+
+    updateColorRange(config.scale, rawMinInteresting, rawMaxInteresting, minInteresting, maxInteresting);
+
+    colorizeBuffer(smoothBuffer, minInteresting, maxInteresting, pixels);
 
     const double totalPixels =
         static_cast<double>(config.width) * config.height;

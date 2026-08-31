@@ -125,21 +125,19 @@ constexpr auto& ACTIVE_PALETTE_STOPS = PALETTE_DEEP_OCEAN;
 // enorme).
 constexpr double BRIGHTNESS_RAMP_ITERATIONS = 12.0;
 
-// Vueltas completas al ciclo de la paleta por cada factor 10x en
-// el recuento de iteraciones (escala logarítmica, no lineal): así
-// la densidad de bandas no se dispara en zoom profundo, donde el
-// recuento crudo de escape puede llegar a miles.
-//
-// Cerca del borde del fractal el recuento de iteraciones es
-// caótico por naturaleza: dos píxeles vecinos pueden escapar en
-// tiempos muy distintos aunque estén a un subpíxel de distancia.
-// Un valor alto acá convierte esa variación en saltos grandes de
-// color pixel a pixel — se ve (y, peor, parpadea de un fotograma a
-// otro durante el zoom) como puntos de colores sueltos en vez de
-// una estructura con forma reconocible, con riesgo de
-// fotosensibilidad. Un valor bajo amortigua esos saltos sin perder
-// el degradado general.
-constexpr double HUE_CYCLES_PER_DECADE = 1.0;
+// Vueltas completas de la paleta a lo largo del rango de
+// iteraciones que de verdad aparece entre los píxeles "de borde"
+// de CADA fotograma (ver resolveHuePhase): no es una escala
+// absoluta. Antes el matiz salía de log10(iteraciones) directo —
+// una escala absoluta fija — y eso hacía que, a medida que
+// maxIterations crecía con la profundidad, la misma variación
+// relativa de detalle ocupara cada vez menos "ancho de banda" de
+// color: el zoom se sentía cada vez más monocromático aunque el
+// borde siguiera mostrando la misma cantidad de estructura.
+// Normalizar al rango real de cada fotograma evita eso: siempre se
+// usa la paleta completa, sin importar qué tan profundo esté el
+// zoom.
+constexpr double HUE_CYCLES_PER_FRAME = 2.5;
 
 // Interpola linealmente entre los dos stops de ACTIVE_PALETTE_STOPS
 // más cercanos a cyclePhase, donde cyclePhase = 0 es el primer
@@ -179,17 +177,42 @@ inline PaletteColor samplePalette(double cyclePhase)
     };
 }
 
-// Color final para un píxel que escapó (nunca llamar con un punto
-// interior: ver isInterior en mandelbrot.cpp, que siempre se pinta
-// negro sólido aparte).
-inline PaletteColor resolveEscapeColor(double smoothIterations)
+// Satura rápido con el recuento crudo de iteraciones, sin depender
+// de maxIterations (ver BRIGHTNESS_RAMP_ITERATIONS).
+inline double resolveBrightness(double smoothIterations)
 {
-    const double brightness =
-        1.0 - std::exp(-smoothIterations / BRIGHTNESS_RAMP_ITERATIONS);
+    return 1.0 - std::exp(-smoothIterations / BRIGHTNESS_RAMP_ITERATIONS);
+}
 
-    const double phase =
-        HUE_CYCLES_PER_DECADE * std::log10(smoothIterations + 1.0);
+// Fase cíclica para smoothIterations, normalizada al rango
+// [minInteresting, maxInteresting] de los píxeles de borde de ESTE
+// fotograma (ver PartialStats en mandelbrot.cpp) en vez de a una
+// fórmula logarítmica absoluta — así el contraste de color no se
+// aplana en zoom profundo. Si el rango es degenerado (sin píxeles
+// de borde en el fotograma, o un solo valor), devuelve fase 0: no
+// hay nada que contrastar.
+inline double resolveHuePhase(
+    double smoothIterations,
+    double minInteresting,
+    double maxInteresting
+)
+{
+    const double range = maxInteresting - minInteresting;
 
+    if (!(range > 0.0))
+    {
+        return 0.0;
+    }
+
+    return HUE_CYCLES_PER_FRAME * (smoothIterations - minInteresting) / range;
+}
+
+// Color final a partir de una fase de ciclo y un brillo ya
+// resueltos (ver resolveHuePhase/resolveBrightness). Nunca llamar
+// con un punto interior: ver isInterior en mandelbrot.cpp, que
+// siempre se pinta negro sólido aparte.
+inline PaletteColor resolveColorFromPhase(double phase, double brightness)
+{
     const PaletteColor stop = samplePalette(phase);
 
     return PaletteColor

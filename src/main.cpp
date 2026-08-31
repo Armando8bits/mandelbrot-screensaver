@@ -804,12 +804,24 @@ int main(int argc, char** argv)
 
     double lastInterestingFraction = initialResult.interestingFraction;
 
-    // scale con el que se generó la textura actualmente mostrada.
-    // Sirve para calcular cuánto "zoom digital" aplicar mientras
-    // se espera el próximo resultado real (ver zoomFactor más
-    // abajo): si scale ya avanzó más allá de esto, la imagen en
-    // pantalla quedó atrás de la animación real.
+    // scale con el que se generó el último fotograma recibido.
     double lastFrameScale = START_SCALE;
+
+    // Scale que en verdad se está mostrando en pantalla, contando
+    // el recorte digital (ver zoomFactor más abajo). Es una
+    // cantidad absoluta (mismas unidades que scale), no un factor
+    // relativo a lastFrameScale — a propósito, porque lastFrameScale
+    // cambia de golpe cada vez que llega un fotograma nuevo del
+    // hilo de fondo, y un factor relativo a una referencia que
+    // salta así se traduce en un pequeño "retroceso" de zoom
+    // visible en cada entrega de fotograma (dos intentos previos
+    // de disimular esto —perseguir el factor con un filtro, y
+    // luego con un límite de velocidad de bajada— seguían
+    // heredando ese salto de referencia). Al ser una cantidad
+    // absoluta, se fuerza a que nunca pueda crecer (ver el min()
+    // más abajo): sin importar cuándo cambie lastFrameScale, jamás
+    // se puede mostrar una vista menos acercada que la anterior.
+    double displayedScale = START_SCALE;
 
     FractalWorker worker;
     worker.start();
@@ -873,8 +885,12 @@ int main(int argc, char** argv)
 
             // Evita un zoomFactor sin sentido comparando el scale
             // profundo del objetivo anterior contra el START_SCALE
-            // recién reiniciado (ver zoomFactor más abajo).
+            // recién reiniciado (ver zoomFactor más abajo). Este
+            // salto sí es instantáneo a propósito: ya tiene su
+            // propio crossfade (transitionBlend), así que no hace
+            // falta disimularlo también.
             lastFrameScale = scale;
+            displayedScale = scale;
             targetElapsedSeconds = 0.0;
         }
 
@@ -1021,18 +1037,29 @@ int main(int argc, char** argv)
             ? static_cast<float>(transitionElapsed / TRANSITION_DURATION_SECONDS)
             : 1.0f;
 
-        // Cuánto avanzó la animación real del zoom desde que se
-        // generó la textura que se está mostrando: si el hilo de
-        // fondo va atrasado, esto compensa con un acercamiento
-        // digital barato en vez de dejar la imagen congelada hasta
-        // que llegue el próximo resultado real (ver zoomFactor en
-        // Renderer::render). Se acota para no volverse una mancha
-        // borrosa si el atraso fuera extremo.
-        const float zoomFactor = static_cast<float>(
-            std::clamp(lastFrameScale / scale, 1.0, MAX_DIGITAL_ZOOM_FACTOR)
+        // Piso de displayedScale: cuánto puede recortarse la
+        // textura actual (lastFrameScale) sin pixelarse más allá de
+        // MAX_DIGITAL_ZOOM_FACTOR. Baja solo cuando llega un
+        // fotograma más profundo (lastFrameScale más chico), nunca
+        // sube de golpe.
+        const double minEffectiveScale = lastFrameScale / MAX_DIGITAL_ZOOM_FACTOR;
+
+        // displayedScale sigue de cerca al scale real de la
+        // animación (que se achica de forma continua) pero el min()
+        // contra su propio valor anterior le impide crecer jamás:
+        // no importa qué haga lastFrameScale al llegar un fotograma
+        // nuevo, nunca se muestra una vista menos acercada que la
+        // del fotograma anterior. El max() con el piso evita pedirle
+        // a la textura actual más recorte del que puede dar sin
+        // pixelarse.
+        displayedScale = std::min(displayedScale, scale);
+        displayedScale = std::max(displayedScale, minEffectiveScale);
+
+        const double zoomFactor = std::clamp(
+            lastFrameScale / displayedScale, 1.0, MAX_DIGITAL_ZOOM_FACTOR
         );
 
-        renderer.render(transitionBlend, zoomFactor);
+        renderer.render(transitionBlend, static_cast<float>(zoomFactor));
 
         glfwSwapBuffers(window);
     }

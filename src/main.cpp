@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <exception>
 #include <iostream>
 #include <mutex>
@@ -73,7 +74,24 @@ namespace
     // resultados más frecuentes del hilo de fondo, así que el
     // zoom da menos saltos visibles en los momentos más caros a
     // costa de una imagen algo menos nítida en esos instantes.
-    constexpr double MIN_RENDER_SCALE = 0.3;
+    //
+    // Bajado de 0.3 a 0.1: cerca de estructura muy fina (donde
+    // incluso con series approximation y rebasing activos un píxel
+    // "difícil" sigue necesitando buena parte de maxIterations para
+    // resolverse bien) un fotograma medía hasta ~0.7s todavía en el
+    // piso de 0.15 — dentro de lo que el zoom digital puede
+    // disimular (~1s, ver MAX_DIGITAL_ZOOM_FACTOR), pero pegado a
+    // ese límite y sin margen: cualquier objetivo un poco más denso
+    // volvía a mostrar la imagen "congelada" (pegada al tope del
+    // zoom digital) mientras scale seguía cambiando por debajo, y
+    // el renderScale nunca se recuperaba mientras durara el tramo
+    // difícil (la fórmula de recuperación solo sube renderScale
+    // cuando un fotograma tarda menos de la mitad del presupuesto
+    // normal, algo que no pasaba ni en el piso de 0.15). 0.1 le da
+    // a la corrección automática de renderScale margen real para
+    // bajar lo suficiente en esos tramos puntuales y volver a subir
+    // en cuanto la zona se vuelve más liviana.
+    constexpr double MIN_RENDER_SCALE = 0.1;
 
     // Por debajo de este renderScale se desactiva el supersampleo
     // de los bordes (ver allowSupersampling en mandelbrot.hpp):
@@ -1033,6 +1051,25 @@ int main(int argc, char** argv)
 
         if (worker.tryTakeResult(frame))
         {
+            // Un fotograma que tarda más de ~1 segundo ya es más de
+            // lo que el zoom digital puede disimular (ver
+            // MAX_DIGITAL_ZOOM_FACTOR): se ve en pantalla como "la
+            // imagen se detiene pero los indicadores (zoom/
+            // coordenadas) siguen avanzando", porque el hilo de
+            // fondo sigue atascado en ESTE fotograma mientras el
+            // bucle principal, independiente, sigue animando scale.
+            // Registrarlo ayuda a diagnosticar esos tramos sin tener
+            // que reproducirlos bajo un depurador.
+            if (frame.computeSeconds > 1.0)
+            {
+                logError(
+                    "Fotograma anormalmente lento: " +
+                    std::to_string(frame.computeSeconds) + "s (presupuesto " +
+                    std::to_string(TARGET_FRAME_SECONDS) + "s), renderScale=" +
+                    std::to_string(renderScale)
+                );
+            }
+
             if (frame.computeSeconds > TARGET_FRAME_SECONDS)
             {
                 // El costo por píxel escala aproximadamente con
@@ -1126,7 +1163,26 @@ int main(int argc, char** argv)
             lastFrameScale / displayedScale, 1.0, MAX_DIGITAL_ZOOM_FACTOR
         );
 
-        renderer.render(transitionBlend, static_cast<float>(zoomFactor));
+        // HUD de diagnóstico (ver Renderer::drawOverlay): la
+        // magnificación real (START_SCALE/scale, no acotada por
+        // MAX_DIGITAL_ZOOM_FACTOR como zoomFactor: esa cota es solo
+        // para el recorte de textura, no para lo que se reporta acá)
+        // y las coordenadas del centro. displayedCenterX/Y ya vienen
+        // en DoubleDouble; toDouble() alcanza y sobra para mostrar
+        // ~15 dígitos significativos en pantalla — más que eso ni
+        // cabe ni aporta nada a simple vista.
+        char zoomText[32];
+        std::snprintf(zoomText, sizeof(zoomText), "Z:%.2e", START_SCALE / scale);
+
+        char coordText[64];
+        std::snprintf(
+            coordText, sizeof(coordText), "C:%.10e %.10e",
+            toDouble(displayedCenterX), toDouble(displayedCenterY)
+        );
+
+        renderer.render(
+            transitionBlend, static_cast<float>(zoomFactor), zoomText, coordText
+        );
 
         glfwSwapBuffers(window);
     }

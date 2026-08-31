@@ -84,6 +84,7 @@ add_executable(
 
     src/renderer/renderer.cpp
     src/renderer/renderer.hpp
+    src/renderer/overlayfont.hpp
 )
 
 # ------------------------------------------------------------

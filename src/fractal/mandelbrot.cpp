@@ -19,6 +19,13 @@ namespace
         int iteration;
         double zx;
         double zy;
+
+        // Vector 2D (normalizado) usado para el sombreado pseudo-3D
+        // (ver computeLightingNormal): 0,0 por defecto para los
+        // puntos interiores o de fallback donde no hace falta
+        // calcularlo (nunca se colorean con la paleta).
+        double normalReal = 0.0;
+        double normalImag = 0.0;
     };
 
     struct PartialStats
@@ -52,6 +59,19 @@ namespace
     // sólido" de "esto escapó, hay que colorearlo" en la segunda
     // pasada (ver colorizeBuffer).
     constexpr double INTERIOR_SENTINEL = -1.0;
+
+    // Buffer intermedio por píxel entre la primera pasada (cálculo
+    // del escape) y la segunda (colorizeBuffer): smoothIterations
+    // (o INTERIOR_SENTINEL) para la paleta, más el vector normal
+    // para el sombreado pseudo-3D (ver computeLightingNormal). Un
+    // solo struct en vez de vectores paralelos por simplicidad y
+    // localidad de caché.
+    struct PixelData
+    {
+        double smoothIterations;
+        double normalReal;
+        double normalImag;
+    };
 
     // Qué tan aferrado queda el rango de color [min,max] al de
     // fotogramas anteriores en vez de saltar al rango crudo de cada
@@ -145,6 +165,68 @@ namespace
         return (x1 * x1 + y2) <= 0.0625;
     }
 
+    // --------------------------------------------------------
+    // Sombreado pseudo-3D a partir de la derivada analítica
+    //
+    // Colorear solo por smoothIterations (ver computeSmoothIterations)
+    // da un degradado plano: dos píxeles vecinos con el mismo
+    // recuento de escape quedan exactamente del mismo color, sin
+    // importar la forma real de la estructura entre ellos. Los
+    // renderizadores de zoom profundo "serios" (Kalles Fraktaler,
+    // mandelbrot-numerics de Claude Heiland-Allen) resuelven esto
+    // con un modo de sombreado que trata el borde del fractal como
+    // una superficie con relieve, iluminada desde una dirección
+    // fija — no es un efecto cosmético inventado, sale de la
+    // dinámica real de la iteración:
+    //
+    // La derivada d(z_n)/d(c) se acumula con la regla de la cadena
+    // sobre z_{n+1} = z_n² + c:
+    //     D_{n+1} = 2·z_n·D_n + 1,   D_0 = 0
+    // (siempre en double normal: solo se usa para la DIRECCIÓN del
+    // sombreado, no para la posición, así que no necesita la
+    // precisión de Coord). En el punto de escape, u = z/D da la
+    // dirección en la que el potencial de escape cambia más rápido
+    // — el "vector normal" de esa superficie imaginaria. u se
+    // normaliza (importa la dirección, no la magnitud) y se
+    // combina con una dirección de luz fija en colorizeBuffer.
+    // --------------------------------------------------------
+
+    struct LightingNormal
+    {
+        double re;
+        double im;
+    };
+
+    LightingNormal computeLightingNormal(double zx, double zy, double dr, double di)
+    {
+        const double dMagSq = dr * dr + di * di;
+
+        // D ≈ 0: la órbita pasó por (o muy cerca de) un punto
+        // crítico y la derivada colapsó. Sin dirección confiable,
+        // se devuelve el vector nulo — colorizeBuffer lo trata como
+        // "sin relieve" (solo el término ambiente de la luz), un
+        // resultado seguro para un caso raro.
+        if (!(dMagSq > 0.0))
+        {
+            return LightingNormal{0.0, 0.0};
+        }
+
+        // u = z / D = z · conj(D) / |D|²
+        const double uRe = (zx * dr + zy * di) / dMagSq;
+        const double uIm = (zy * dr - zx * di) / dMagSq;
+
+        const double uMagSq = uRe * uRe + uIm * uIm;
+
+        if (!(uMagSq > 0.0))
+        {
+            return LightingNormal{0.0, 0.0};
+        }
+
+        const double uMag = std::sqrt(uMagSq);
+
+        return LightingNormal{uRe / uMag, uIm / uMag};
+    }
+
     // Plantilla sobre el tipo de coordenada: instanciada con
     // double da exactamente el mismo código (y velocidad) que la
     // implementación original de un solo double; instanciada con
@@ -185,6 +267,10 @@ namespace
         int checkPeriod = 1;
         int checkCounter = 0;
 
+        // Derivada d(z)/d(c) (ver "Sombreado pseudo-3D" más arriba).
+        double dr = 0.0;
+        double di = 0.0;
+
         int iteration = 0;
 
         while (
@@ -192,11 +278,36 @@ namespace
             iteration < maxIterations
         )
         {
+            // z_n (antes de este paso) para la regla de la cadena
+            // de la derivada — ver el comentario junto a
+            // computeLightingNormal.
+            const double zxOld = approx(zx);
+            const double zyOld = approx(zy);
+
+            const double newDr = 2.0 * (zxOld * dr - zyOld * di) + 1.0;
+            const double newDi = 2.0 * (zxOld * di + zyOld * dr);
+
             const Coord newZx = zx * zx - zy * zy + x;
             const Coord newZy = (zx * zy) * 2.0 + y;
 
             zx = newZx;
             zy = newZy;
+            dr = newDr;
+            di = newDi;
+
+            // Reescala periódica: sin techo natural, D puede
+            // desbordar un double bastante antes que z (acotado a
+            // magnitud <= 4 mientras no escapa). Solo importa la
+            // DIRECCIÓN final de D (computeLightingNormal
+            // normaliza), así que reescalar ambos componentes por
+            // igual no cambia el resultado.
+            const double dMagSq = dr * dr + di * di;
+
+            if (dMagSq > 1e250)
+            {
+                dr *= 1e-150;
+                di *= 1e-150;
+            }
 
             ++iteration;
 
@@ -218,7 +329,11 @@ namespace
             }
         }
 
-        return EscapeResult{iteration, toDouble(zx), toDouble(zy)};
+        const double finalZx = toDouble(zx);
+        const double finalZy = toDouble(zy);
+        const LightingNormal normal = computeLightingNormal(finalZx, finalZy, dr, di);
+
+        return EscapeResult{iteration, finalZx, finalZy, normal.re, normal.im};
     }
 
     bool isInterior(const EscapeResult& escape, int maxIterations)
@@ -273,6 +388,18 @@ namespace
     {
         std::vector<double> zReal;
         std::vector<double> zImag;
+
+        // Coeficientes A,B,C (complejos) de la serie de Taylor de
+        // dz_n en función de dc — ver "Series approximation" más
+        // abajo. Misma indexación que zReal/zImag: el índice k
+        // corresponde a la iteración k+1 (dz_{k+1} ≈ A[k]·dc +
+        // B[k]·dc² + C[k]·dc³).
+        std::vector<double> aReal;
+        std::vector<double> aImag;
+        std::vector<double> bReal;
+        std::vector<double> bImag;
+        std::vector<double> cReal;
+        std::vector<double> cImag;
     };
 
     ReferenceOrbit computeReferenceOrbit(
@@ -284,12 +411,52 @@ namespace
         ReferenceOrbit orbit;
         orbit.zReal.reserve(maxIterations);
         orbit.zImag.reserve(maxIterations);
+        orbit.aReal.reserve(maxIterations);
+        orbit.aImag.reserve(maxIterations);
+        orbit.bReal.reserve(maxIterations);
+        orbit.bImag.reserve(maxIterations);
+        orbit.cReal.reserve(maxIterations);
+        orbit.cImag.reserve(maxIterations);
 
         BigFloat zx;
         BigFloat zy;
 
+        // Coeficientes de la serie, acumulados en double normal: no
+        // necesitan más precisión que dz mismo (ver el comentario
+        // junto a ReferenceOrbit sobre por qué dz alcanza con
+        // double).
+        double aReal = 0.0, aImag = 0.0;
+        double bReal = 0.0, bImag = 0.0;
+        double cReal = 0.0, cImag = 0.0;
+
         for (int i = 0; i < maxIterations; ++i)
         {
+            // Z_n (antes de este paso) para la recurrencia de los
+            // coeficientes — misma idea que zFullRealOld en
+            // computeEscapePerturbation.
+            const double zxOld = zx.toDouble();
+            const double zyOld = zy.toDouble();
+
+            // A_{n+1} = 2·Z_n·A_n + 1
+            const double newAReal = 2.0 * (zxOld * aReal - zyOld * aImag) + 1.0;
+            const double newAImag = 2.0 * (zxOld * aImag + zyOld * aReal);
+
+            // B_{n+1} = 2·Z_n·B_n + A_n²
+            const double aSqReal = aReal * aReal - aImag * aImag;
+            const double aSqImag = 2.0 * aReal * aImag;
+            const double newBReal = 2.0 * (zxOld * bReal - zyOld * bImag) + aSqReal;
+            const double newBImag = 2.0 * (zxOld * bImag + zyOld * bReal) + aSqImag;
+
+            // C_{n+1} = 2·Z_n·C_n + 2·A_n·B_n
+            const double abReal = 2.0 * (aReal * bReal - aImag * bImag);
+            const double abImag = 2.0 * (aReal * bImag + aImag * bReal);
+            const double newCReal = 2.0 * (zxOld * cReal - zyOld * cImag) + abReal;
+            const double newCImag = 2.0 * (zxOld * cImag + zyOld * cReal) + abImag;
+
+            aReal = newAReal; aImag = newAImag;
+            bReal = newBReal; bImag = newBImag;
+            cReal = newCReal; cImag = newCImag;
+
             const BigFloat newZx = zx * zx - zy * zy + centerX;
             const BigFloat newZy = (zx * zy + zx * zy) + centerY;
 
@@ -301,6 +468,12 @@ namespace
 
             orbit.zReal.push_back(zxd);
             orbit.zImag.push_back(zyd);
+            orbit.aReal.push_back(aReal);
+            orbit.aImag.push_back(aImag);
+            orbit.bReal.push_back(bReal);
+            orbit.bImag.push_back(bImag);
+            orbit.cReal.push_back(cReal);
+            orbit.cImag.push_back(cImag);
 
             if (zxd * zxd + zyd * zyd > 4.0)
             {
@@ -311,6 +484,80 @@ namespace
         return orbit;
     }
 
+    // --------------------------------------------------------
+    // Series approximation (SA)
+    //
+    // Saltea de un salto los primeros S pasos de CADA píxel del
+    // fotograma, comunes a todos ellos mientras dc (el offset del
+    // píxel respecto al centro) siga siendo chico: en vez de
+    // arrancar dz en 0 e iterar paso a paso desde n=0, se evalúa la
+    // serie de Taylor de dz_n en dc (coeficientes A,B,C de
+    // ReferenceOrbit, calculados una sola vez por fotograma junto
+    // con la órbita de referencia) y recién se arranca la iteración
+    // normal por perturbación en n=S. Es la misma técnica que usan
+    // los renderizadores de zoom profundo "serios" (Kalles
+    // Fraktaler, FractalZoomer): sin esto, cada píxel repite miles
+    // de pasos prácticamente IDÉNTICOS cerca del centro de la
+    // cámara antes de empezar a diferenciarse, y ese costo crece
+    // sin límite con maxIterations.
+    //
+    // La validez de la serie se limita a su radio de convergencia:
+    // se busca, con el dc de la esquina más lejana del centro (el
+    // peor caso de todo el fotograma — si la serie es válida ahí,
+    // es válida en cualquier punto más cercano al centro), el mayor
+    // S tal que el término cúbico siga siendo despreciable frente
+    // al lineal. SA_TOLERANCE es deliberadamente estricto: prioriza
+    // no saltear nada antes que arriesgar un resultado incorrecto
+    // por una aproximación dudosa.
+    // --------------------------------------------------------
+
+    constexpr double SA_TOLERANCE = 1e-9;
+
+    // Saltar menos que esto no vale la pena el riesgo/complejidad
+    // extra: el ahorro de tiempo de un salto chico es despreciable
+    // frente al costo fijo de evaluar la serie por píxel.
+    constexpr int SA_MIN_USEFUL_SKIP = 64;
+
+    int computeSeriesApproxSkip(
+        const ReferenceOrbit& orbit,
+        double cornerDcReal,
+        double cornerDcImag,
+        int maxIterations
+    )
+    {
+        const int refLength = static_cast<int>(orbit.zReal.size());
+        const int searchLimit = std::min(refLength, maxIterations);
+
+        const double dc2Real = cornerDcReal * cornerDcReal - cornerDcImag * cornerDcImag;
+        const double dc2Imag = 2.0 * cornerDcReal * cornerDcImag;
+
+        const double dc3Real = dc2Real * cornerDcReal - dc2Imag * cornerDcImag;
+        const double dc3Imag = dc2Real * cornerDcImag + dc2Imag * cornerDcReal;
+
+        int safeSkip = 0;
+
+        for (int n = 0; n < searchLimit; ++n)
+        {
+            const double term1Real = orbit.aReal[n] * cornerDcReal - orbit.aImag[n] * cornerDcImag;
+            const double term1Imag = orbit.aReal[n] * cornerDcImag + orbit.aImag[n] * cornerDcReal;
+
+            const double term3Real = orbit.cReal[n] * dc3Real - orbit.cImag[n] * dc3Imag;
+            const double term3Imag = orbit.cReal[n] * dc3Imag + orbit.cImag[n] * dc3Real;
+
+            const double term1Mag = std::sqrt(term1Real * term1Real + term1Imag * term1Imag);
+            const double term3Mag = std::sqrt(term3Real * term3Real + term3Imag * term3Imag);
+
+            if (term3Mag > SA_TOLERANCE * std::max(term1Mag, 1e-300))
+            {
+                break;
+            }
+
+            safeSkip = n + 1;
+        }
+
+        return safeSkip >= SA_MIN_USEFUL_SKIP ? safeSkip : 0;
+    }
+
     // Umbral de la heurística de glitch: si el punto "real" (Z_n +
     // dz_n) sale más de ~1000x más chico que la propia perturbación
     // dz_n, es que hubo cancelación entre ambos — señal de que la
@@ -318,6 +565,30 @@ namespace
     // esta iteración.
     constexpr double GLITCH_MAGNITUDE_RATIO = 1e-6;
 
+    // Cuántas iteraciones VERDADERAS (no de índice de referencia)
+    // deben pasar desde el último rebase antes de intentar otro
+    // (ver "Rebasing" junto a computeEscapePerturbation): si la
+    // cancelación reaparece casi de inmediato después de rebasear,
+    // es señal de que rebasear no está ayudando en esta zona
+    // puntual, y hay que caer al camino anterior (fallback en
+    // BigFloat, o ignorar la señal sin presupuesto) en vez de
+    // rebasear en bucle sin avanzar de verdad.
+    constexpr int REBASE_MIN_ITERATIONS_BEFORE_RETRY = 8;
+
+    // Deliberadamente SIN techo a cuántas veces puede rebasear un
+    // mismo píxel, ni presupuesto compartido entre píxeles: se
+    // probaron ambos (un tope por píxel y un presupuesto agregado
+    // por franja de filas) y los dos empeoraban el rendimiento en
+    // vez de mejorarlo. La razón: una vez agotado cualquiera de los
+    // dos, el píxel cae al camino anterior a rebasing —"ignorar la
+    // señal y seguir con dz corrupto" (si no hay presupuesto de
+    // fallback) o BigFloat acotado (si lo hay)— y un dz corrupto
+    // rara vez escapa limpio, así que termina corriendo el
+    // maxIterations COMPLETO de todas formas: más caro que dejarlo
+    // rebasear. Como cada rebase es un reinicio O(1) (no una
+    // iteración BigFloat) y n —la iteración verdadera— ya está
+    // acotada por maxIterations sin importar cuántas veces se
+    // rebasee, no hace falta ningún techo adicional por seguridad.
     struct PerturbationResult
     {
         EscapeResult escape;
@@ -335,13 +606,16 @@ namespace
     // sigue iterando (perdiendo algo de precisión puntual, nunca
     // corrompiendo el color), y si se acaba la órbita de referencia
     // sin resolver el píxel, se lo da por interior en vez de
-    // devolver un punto "escapado" con datos basura.
+    // devolver un punto "escapado" con datos basura. Antes de
+    // llegar a necesitar ese presupuesto, ver "Rebasing" más abajo:
+    // resuelve la MAYORÍA de las cancelaciones sin BigFloat.
     PerturbationResult computeEscapePerturbation(
         double dcReal,
         double dcImag,
         const ReferenceOrbit& orbit,
         int maxIterations,
-        bool allowFallback
+        bool allowFallback,
+        int skipIterations
     )
     {
         double zr = 0.0;
@@ -349,6 +623,65 @@ namespace
 
         double dzReal = 0.0;
         double dzImag = 0.0;
+
+        // Derivada d(z)/d(c) del PÍXEL (no de la referencia): la
+        // misma regla D_{n+1}=2·z_n·D_n+1 de computeEscape, pero
+        // usando el z completo (Z_n+dz_n) porque Z_n no depende de
+        // dc y no aporta a esta derivada. Se calcula con el z_n
+        // ANTERIOR a este paso (zFullRealOld/zFullImagOld), antes
+        // de actualizar dzReal/dzImag — ver "Sombreado pseudo-3D"
+        // junto a computeLightingNormal.
+        double dr = 0.0;
+        double di = 0.0;
+
+        int startN = 0;
+
+        if (skipIterations > 0)
+        {
+            // Arranca en n=S evaluando la serie de Taylor de
+            // ReferenceOrbit en el dc de ESTE píxel (ver "Series
+            // approximation"), en vez de en n=0 con dz=0: los
+            // primeros S pasos ya se sabe que son, hasta
+            // SA_TOLERANCE, los mismos para cualquier píxel de este
+            // fotograma.
+            const int s = skipIterations;
+
+            const double aReal = orbit.aReal[s - 1];
+            const double aImag = orbit.aImag[s - 1];
+            const double bReal = orbit.bReal[s - 1];
+            const double bImag = orbit.bImag[s - 1];
+            const double cReal = orbit.cReal[s - 1];
+            const double cImag = orbit.cImag[s - 1];
+
+            const double dc2Real = dcReal * dcReal - dcImag * dcImag;
+            const double dc2Imag = 2.0 * dcReal * dcImag;
+
+            const double dc3Real = dc2Real * dcReal - dc2Imag * dcImag;
+            const double dc3Imag = dc2Real * dcImag + dc2Imag * dcReal;
+
+            dzReal = (aReal * dcReal - aImag * dcImag)
+                   + (bReal * dc2Real - bImag * dc2Imag)
+                   + (cReal * dc3Real - cImag * dc3Imag);
+
+            dzImag = (aReal * dcImag + aImag * dcReal)
+                   + (bReal * dc2Imag + bImag * dc2Real)
+                   + (cReal * dc3Imag + cImag * dc3Real);
+
+            // D_S = d(dz_S)/d(dc) = A_S + 2·B_S·dc + 3·C_S·dc²:
+            // derivada de la serie evaluada en este dc, da la
+            // derivada correcta en el punto de salto sin necesitar
+            // una serie aparte solo para la iluminación.
+            dr = aReal + 2.0 * (bReal * dcReal - bImag * dcImag)
+               + 3.0 * (cReal * dc2Real - cImag * dc2Imag);
+
+            di = aImag + 2.0 * (bReal * dcImag + bImag * dcReal)
+               + 3.0 * (cReal * dc2Imag + cImag * dc2Real);
+
+            zr = orbit.zReal[s - 1];
+            zi = orbit.zImag[s - 1];
+
+            startN = s;
+        }
 
         const int refLength = static_cast<int>(orbit.zReal.size());
 
@@ -359,14 +692,61 @@ namespace
         // cada píxel interior corre las maxIterations completas —
         // exactamente el costo que esta misma optimización ya
         // había eliminado en el camino sin perturbación, y que acá
-        // se había quedado afuera por descuido.
+        // se había quedado afuera por descuido. Arranca de cero
+        // aunque la iteración empiece en n=S: no necesita historia
+        // previa, solo detectar un ciclo desde donde sea que
+        // empecemos.
         double checkReal = 0.0;
         double checkImag = 0.0;
         int checkPeriod = 1;
         int checkCounter = 0;
 
-        for (int n = 0; n < maxIterations; ++n)
+        // --------------------------------------------------------
+        // Rebasing
+        //
+        // dz_n = z_n - Z_{refIndex} vale para CUALQUIER elección de
+        // refIndex, no solo refIndex=n: la identidad de la
+        // perturbación (dz_{k+1}=2·Z_k·dz_k+dz_k²+dc, derivada al
+        // principio de este archivo) sale de restar z_{k+1}=z_k²+c
+        // menos Z_{k+1}=Z_k²+C_ref y factorizar — eso vale para
+        // cualquier k mientras Z_k,Z_{k+1} sean entradas
+        // CONSECUTIVAS de la misma órbita de referencia, sin
+        // importar qué "iteración verdadera" n les asignemos por
+        // fuera. refIndex es ese índice de referencia, DESACOPLADO
+        // de n (la iteración verdadera, que sigue contando para el
+        // color y el límite de maxIterations sin verse afectada).
+        //
+        // Cuando actualReal/actualImag (z_n, el valor real) resulta
+        // mucho más chico que dzReal/dzImag (cancelación — la misma
+        // señal que antes solo servía para pedir el fallback en
+        // BigFloat), en vez de resignarse a perder precisión: como
+        // Z_0=0 exactamente, dz = z_n - Z_0 = z_n SIN NINGUNA
+        // aproximación — alcanza con tratar el z_n recién detectado
+        // como el dz de un reinicio contra el PRINCIPIO de la misma
+        // órbita de referencia (refIndex=0) y seguir iterando desde
+        // ahí. Es exacto, no una aproximación, por eso no hace
+        // falta presupuesto de fallback para intentarlo. refIndex
+        // puede reiniciarse así varias veces por píxel; cada
+        // reinicio es, en la práctica, la causa real detrás de la
+        // mayoría de las manchas negras que antes solo se
+        // disimulaban con el fallback en BigFloat o se pintaban
+        // como interior.
+        //
+        // Solo si la cancelación reaparece casi de inmediato después
+        // de un rebase (ver REBASE_MIN_ITERATIONS_BEFORE_RETRY) se
+        // sospecha que rebasear no está ayudando en esta zona
+        // puntual, y recién ahí se cae al camino anterior (fallback
+        // en BigFloat, o ignorar la señal sin presupuesto).
+        // --------------------------------------------------------
+
+        int refIndex = startN;
+        int iterationsSinceRebase = REBASE_MIN_ITERATIONS_BEFORE_RETRY;
+
+        for (int n = startN; n < maxIterations; ++n)
         {
+            const double zFullRealOld = zr + dzReal;
+            const double zFullImagOld = zi + dzImag;
+
             // dz_{n+1} = 2·Z_n·dz_n + dz_n² + dc
             const double newDzReal =
                 2.0 * (zr * dzReal - zi * dzImag)
@@ -381,37 +761,41 @@ namespace
             dzReal = newDzReal;
             dzImag = newDzImag;
 
-            if (n >= refLength)
+            const double newDr = 2.0 * (zFullRealOld * dr - zFullImagOld * di) + 1.0;
+            const double newDi = 2.0 * (zFullRealOld * di + zFullImagOld * dr);
+
+            dr = newDr;
+            di = newDi;
+
+            const double dMagSq = dr * dr + di * di;
+
+            if (dMagSq > 1e250)
+            {
+                dr *= 1e-150;
+                di *= 1e-150;
+            }
+
+            if (refIndex >= refLength)
             {
                 // La referencia se acabó (escapó antes que este
-                // píxel) sin que este píxel se resolviera todavía.
-                // Antes de rendirse: el último valor de referencia
-                // disponible (zr,zi, todavía el de la última vuelta
-                // válida) ya tiene magnitud mayor a 2 —es justo por
-                // eso que la referencia paró ahí—, así que un paso
-                // más de z→z²+c solo puede alejarlo más del origen.
-                // Usarlo como aproximación para EStE píxel es válido
-                // mientras dz siga siendo chico (la premisa de toda
-                // la perturbación): si con eso ya da por escapado,
-                // es un resultado real, no hace falta ni fallback ni
-                // darlo por interior. Antes esto se resolvía siempre
-                // como interior (negro), pintando de negro zonas que
-                // en realidad ya habían escapado y debían mostrar
-                // color.
-                const double proxyReal = zr + dzReal;
-                const double proxyImag = zi + dzImag;
-
-                if (proxyReal * proxyReal + proxyImag * proxyImag > 4.0)
-                {
-                    return PerturbationResult{ EscapeResult{n + 1, proxyReal, proxyImag}, false };
-                }
-
-                // Con la aproximación tampoco alcanza a confirmar
-                // que escapó: hace falta precisión completa para
-                // saber qué pasa de verdad. Sin presupuesto para
-                // eso, se lo da por interior (negro sólido, un
-                // resultado seguro) en vez de devolver un punto
-                // "escapado" con zx=zy=0 que rompería el color.
+                // píxel) sin que este píxel se resolviera todavía:
+                // no queda ninguna Z válida para seguir combinando
+                // con dz de forma barata. A diferencia de una
+                // cancelación (donde el z real es CHICO, y por eso
+                // vale rebasear contra Z_0=0 sin aproximar nada, ver
+                // "Rebasing" más arriba), acá zr ya tiene magnitud
+                // mayor a 2 —es justo por eso que la referencia paró
+                // ahí—: no hay ninguna base chica y confiable desde
+                // la cual reiniciar. (Una versión anterior de este
+                // bloque intentaba un chequeo "proxy" con zr+dzReal
+                // para adivinar si ya había escapado: resultó ser
+                // casi una tautología —con zr ya por encima del
+                // radio de escape, casi cualquier dz deja la suma
+                // por encima de 4— así que declaraba "escapado" de
+                // forma prematura para píxeles que en realidad
+                // seguían resolviéndose mucho más adelante o nunca.
+                // Hace falta precisión completa para saber qué pasa
+                // de verdad.)
                 if (!allowFallback)
                 {
                     return PerturbationResult{ EscapeResult{maxIterations, 0.0, 0.0}, false };
@@ -420,8 +804,9 @@ namespace
                 return PerturbationResult{ EscapeResult{n, 0.0, 0.0}, true };
             }
 
-            zr = orbit.zReal[n];
-            zi = orbit.zImag[n];
+            zr = orbit.zReal[refIndex];
+            zi = orbit.zImag[refIndex];
+            ++refIndex;
 
             const double actualReal = zr + dzReal;
             const double actualImag = zi + dzImag;
@@ -429,10 +814,40 @@ namespace
             const double actualMagSq = actualReal * actualReal + actualImag * actualImag;
             const double dzMagSq = dzReal * dzReal + dzImag * dzImag;
 
-            if (allowFallback && dzMagSq > 0.0 && actualMagSq < dzMagSq * GLITCH_MAGNITUDE_RATIO)
+            if (dzMagSq > 0.0 && actualMagSq < dzMagSq * GLITCH_MAGNITUDE_RATIO)
             {
-                return PerturbationResult{ EscapeResult{n + 1, actualReal, actualImag}, true };
+                if (iterationsSinceRebase >= REBASE_MIN_ITERATIONS_BEFORE_RETRY)
+                {
+                    // Ver "Rebasing" más arriba: exacto, no una
+                    // aproximación, así que no hace falta
+                    // presupuesto de fallback para esto. Deliberado
+                    // no limitarlo con un presupuesto compartido
+                    // (se probó y empeoraba las cosas): una vez
+                    // agotado, el píxel cae a "ignorar la señal y
+                    // seguir con dz corrupto" (ver más abajo), que
+                    // rara vez escapa limpio y termina corriendo el
+                    // maxIterations COMPLETO de todas formas — más
+                    // caro que dejar rebasear, no más barato.
+                    dzReal = actualReal;
+                    dzImag = actualImag;
+                    zr = 0.0;
+                    zi = 0.0;
+                    refIndex = 0;
+                    iterationsSinceRebase = 0;
+                    continue;
+                }
+
+                // Rebasear hace poco no evitó que la cancelación
+                // volviera casi de inmediato: cae al camino
+                // anterior, igual que antes de que existiera
+                // rebasing.
+                if (allowFallback)
+                {
+                    return PerturbationResult{ EscapeResult{n + 1, actualReal, actualImag}, true };
+                }
             }
+
+            ++iterationsSinceRebase;
 
             if (actualReal == checkReal && actualImag == checkImag)
             {
@@ -449,7 +864,12 @@ namespace
 
             if (actualMagSq > 4.0)
             {
-                return PerturbationResult{ EscapeResult{n + 1, actualReal, actualImag}, false };
+                const LightingNormal normal =
+                    computeLightingNormal(actualReal, actualImag, dr, di);
+
+                return PerturbationResult{
+                    EscapeResult{n + 1, actualReal, actualImag, normal.re, normal.im}, false
+                };
             }
         }
 
@@ -478,24 +898,58 @@ namespace
         // principal (ver computeEscape): acá cada iteración es
         // aritmética BigFloat, mucho más cara, así que un píxel
         // interior sin esto sería el caso más costoso posible.
+        //
+        // El chequeo debe hacerse sobre el z DESPUÉS de actualizar
+        // (como en computeEscape), nunca antes: z arranca en 0
+        // exactamente igual que el centinela inicial de
+        // checkX/checkY (también 0), así que comparar contra el z
+        // de ANTES de la primera actualización disparaba un "ciclo"
+        // falso en la primerísima iteración — este camino
+        // devolvía SIEMPRE "interior" (negro) sin importar el
+        // punto, para cualquier entrada. Como es el único camino
+        // que resuelve los píxeles más difíciles (los que
+        // necesitan corrección en BigFloat), este bug era en la
+        // práctica una fuente directa de manchas negras.
         double checkX = 0.0;
         double checkY = 0.0;
         int checkPeriod = 1;
         int checkCounter = 0;
 
-        int iteration = 0;
-        double zxd = 0.0;
-        double zyd = 0.0;
+        // Misma derivada d(z)/d(c) que en computeEscape, en double
+        // normal (ver "Sombreado pseudo-3D"): no hace falta
+        // precisión BigFloat para esto, solo para la posición.
+        double dr = 0.0;
+        double di = 0.0;
 
-        while (iteration < maxIterations)
+        int iteration = 0;
+        double zxd = zx.toDouble();
+        double zyd = zy.toDouble();
+
+        while (zxd * zxd + zyd * zyd <= 4.0 && iteration < maxIterations)
         {
+            const double newDr = 2.0 * (zxd * dr - zyd * di) + 1.0;
+            const double newDi = 2.0 * (zxd * di + zyd * dr);
+
+            const BigFloat newZx = zx * zx - zy * zy + cx;
+            const BigFloat newZy = (zx * zy + zx * zy) + cy;
+
+            zx = newZx;
+            zy = newZy;
+            dr = newDr;
+            di = newDi;
+
+            const double dMagSq = dr * dr + di * di;
+
+            if (dMagSq > 1e250)
+            {
+                dr *= 1e-150;
+                di *= 1e-150;
+            }
+
+            ++iteration;
+
             zxd = zx.toDouble();
             zyd = zy.toDouble();
-
-            if (zxd * zxd + zyd * zyd > 4.0)
-            {
-                break;
-            }
 
             if (zxd == checkX && zyd == checkY)
             {
@@ -510,17 +964,11 @@ namespace
                 checkX = zxd;
                 checkY = zyd;
             }
-
-            const BigFloat newZx = zx * zx - zy * zy + cx;
-            const BigFloat newZy = (zx * zy + zx * zy) + cy;
-
-            zx = newZx;
-            zy = newZy;
-
-            ++iteration;
         }
 
-        return EscapeResult{iteration, zxd, zyd};
+        const LightingNormal normal = computeLightingNormal(zxd, zyd, dr, di);
+
+        return EscapeResult{iteration, zxd, zyd, normal.re, normal.im};
     }
 
     template <typename Coord>
@@ -530,7 +978,7 @@ namespace
         const Coord& centerY,
         int rowStart,
         int rowEnd,
-        std::vector<double>& smoothBuffer,
+        std::vector<PixelData>& pixelBuffer,
         PartialStats& stats,
         const std::atomic<bool>* cancelFlag
     )
@@ -602,7 +1050,7 @@ namespace
                 // conoce el rango real de todo el fotograma.
                 if (centerInterior)
                 {
-                    smoothBuffer[index] = INTERIOR_SENTINEL;
+                    pixelBuffer[index] = PixelData{INTERIOR_SENTINEL, 0.0, 0.0};
                     continue;
                 }
 
@@ -618,7 +1066,10 @@ namespace
                     // y pagar 4x ese costo justo cuando el
                     // presupuesto ya está exigido es lo que puede
                     // hacer que un solo fotograma tarde varios
-                    // segundos.
+                    // segundos. El vector normal (ver más abajo) no
+                    // se promedia entre submuestras: usa siempre la
+                    // del píxel central, que ya representa bien el
+                    // detalle fino que el relieve quiere resaltar.
                     if (config.allowSupersampling)
                     {
                         static constexpr double OFFSETS[3][2] =
@@ -649,7 +1100,7 @@ namespace
                     stats.maxInterestingSmooth = std::max(stats.maxInterestingSmooth, smoothSum);
                 }
 
-                smoothBuffer[index] = smoothSum;
+                pixelBuffer[index] = PixelData{smoothSum, centerEscape.normalReal, centerEscape.normalImag};
             }
         }
 
@@ -670,9 +1121,10 @@ namespace
         const BigFloat& centerX,
         const BigFloat& centerY,
         const ReferenceOrbit& orbit,
+        int skipIterations,
         int rowStart,
         int rowEnd,
-        std::vector<double>& smoothBuffer,
+        std::vector<PixelData>& pixelBuffer,
         PartialStats& stats,
         const std::atomic<bool>* cancelFlag
     )
@@ -702,6 +1154,24 @@ namespace
         // color es preferible a que el screensaver se cuelgue.
         constexpr double MAX_FALLBACK_FRACTION = 0.05;
 
+        // Techo de iteraciones para UNA sola llamada de fallback,
+        // independiente de config.maxIterations: sin esto, un
+        // único píxel que no escape rápido ni quede atrapado en un
+        // ciclo detectable corre el maxIterations COMPLETO en
+        // BigFloat (~200x el costo de una iteración normal) — con
+        // maxIterations en los miles en zoom profundo, ESE SOLO
+        // píxel ya alcanza para colgar el fotograma varios
+        // segundos, sin importar qué tan chico sea
+        // MAX_FALLBACK_FRACTION (ese presupuesto acota CUÁNTOS
+        // píxeles pueden pedir fallback, no cuánto puede costar
+        // CADA UNO). Con este techo, el costo de cualquier llamada
+        // de fallback queda acotado a una constante. Si no se
+        // resuelve dentro de este límite, se lo da por interior
+        // (negro): una aproximación potencialmente incorrecta para
+        // un puñado de píxeles muy puntuales, preferible a
+        // arriesgar que el fotograma entero se cuelgue.
+        constexpr int MAX_FALLBACK_ITERATIONS = 500;
+
         int64_t fallbackBudget = static_cast<int64_t>(
             (rowEnd - rowStart) * static_cast<int64_t>(width) * MAX_FALLBACK_FRACTION
         );
@@ -711,7 +1181,7 @@ namespace
             const bool allowFallback = fallbackBudget > 0;
 
             const PerturbationResult result = computeEscapePerturbation(
-                dcReal, dcImag, orbit, config.maxIterations, allowFallback
+                dcReal, dcImag, orbit, config.maxIterations, allowFallback, skipIterations
             );
 
             // result.needsFallback solo puede ser true si
@@ -722,7 +1192,10 @@ namespace
             if (result.needsFallback)
             {
                 --fallbackBudget;
-                return computeEscapeBigFloatFallback(centerX, centerY, dcReal, dcImag, config.maxIterations);
+                return computeEscapeBigFloatFallback(
+                    centerX, centerY, dcReal, dcImag,
+                    std::min(config.maxIterations, MAX_FALLBACK_ITERATIONS)
+                );
             }
 
             return result.escape;
@@ -755,7 +1228,7 @@ namespace
 
                 if (centerInterior)
                 {
-                    smoothBuffer[index] = INTERIOR_SENTINEL;
+                    pixelBuffer[index] = PixelData{INTERIOR_SENTINEL, 0.0, 0.0};
                     continue;
                 }
 
@@ -792,7 +1265,7 @@ namespace
                     stats.maxInterestingSmooth = std::max(stats.maxInterestingSmooth, smoothSum);
                 }
 
-                smoothBuffer[index] = smoothSum;
+                pixelBuffer[index] = PixelData{smoothSum, centerEscape.normalReal, centerEscape.normalImag};
             }
         }
 
@@ -808,8 +1281,9 @@ namespace
         const BigFloat& centerX,
         const BigFloat& centerY,
         const ReferenceOrbit& orbit,
+        int skipIterations,
         unsigned int threadCount,
-        std::vector<double>& smoothBuffer,
+        std::vector<PixelData>& pixelBuffer,
         std::vector<PartialStats>& partials,
         const std::atomic<bool>* cancelFlag
     )
@@ -817,7 +1291,8 @@ namespace
         if (threadCount <= 1)
         {
             generatePerturbationRows(
-                config, centerX, centerY, orbit, 0, config.height, smoothBuffer, partials[0], cancelFlag
+                config, centerX, centerY, orbit, skipIterations, 0, config.height,
+                pixelBuffer, partials[0], cancelFlag
             );
             return;
         }
@@ -841,13 +1316,13 @@ namespace
             // excepción acá adentro sin capturar mataría todo el
             // proceso vía std::terminate.
             workers.emplace_back(
-                [&config, &centerX, &centerY, &orbit, rowStart, rowEnd, &smoothBuffer, &partials, i, cancelFlag]()
+                [&config, &centerX, &centerY, &orbit, skipIterations, rowStart, rowEnd, &pixelBuffer, &partials, i, cancelFlag]()
                 {
                     try
                     {
                         generatePerturbationRows(
-                            config, centerX, centerY, orbit, rowStart, rowEnd,
-                            smoothBuffer, partials[i], cancelFlag
+                            config, centerX, centerY, orbit, skipIterations, rowStart, rowEnd,
+                            pixelBuffer, partials[i], cancelFlag
                         );
                     }
                     catch (const std::exception& e)
@@ -882,7 +1357,7 @@ namespace
         const Coord& centerX,
         const Coord& centerY,
         unsigned int threadCount,
-        std::vector<double>& smoothBuffer,
+        std::vector<PixelData>& pixelBuffer,
         std::vector<PartialStats>& partials,
         const std::atomic<bool>* cancelFlag
     )
@@ -890,7 +1365,7 @@ namespace
         if (threadCount <= 1)
         {
             generateRows<Coord>(
-                config, centerX, centerY, 0, config.height, smoothBuffer, partials[0], cancelFlag
+                config, centerX, centerY, 0, config.height, pixelBuffer, partials[0], cancelFlag
             );
             return;
         }
@@ -918,13 +1393,13 @@ namespace
             // para relanzarla ya en el hilo que llamó a
             // generateMandelbrot, donde sí se puede atrapar.
             workers.emplace_back(
-                [&config, &centerX, &centerY, rowStart, rowEnd, &smoothBuffer, &partials, i, cancelFlag]()
+                [&config, &centerX, &centerY, rowStart, rowEnd, &pixelBuffer, &partials, i, cancelFlag]()
                 {
                     try
                     {
                         generateRows<Coord>(
                             config, centerX, centerY, rowStart, rowEnd,
-                            smoothBuffer, partials[i], cancelFlag
+                            pixelBuffer, partials[i], cancelFlag
                         );
                     }
                     catch (const std::exception& e)
@@ -958,21 +1433,30 @@ namespace
     // el color del cálculo del escape es lo que permite normalizar
     // al rango real de cada fotograma en vez de a una fórmula
     // absoluta que se aplana en zoom profundo.
+    // Dirección de luz fija (arriba-izquierda, el ángulo clásico
+    // para que el relieve se lea como "iluminado desde arriba" en
+    // vez de invertido) y término ambiente (evita que la cara de
+    // sombra quede en negro puro, que se confundiría con el
+    // interior del conjunto).
+    constexpr double LIGHT_RE = -0.70710678118654752440; // cos(135°)
+    constexpr double LIGHT_IM = 0.70710678118654752440;  // sin(135°)
+    constexpr double LIGHT_AMBIENT = 1.5;
+
     void colorizeBuffer(
-        const std::vector<double>& smoothBuffer,
+        const std::vector<PixelData>& pixelBuffer,
         double minInteresting,
         double maxInteresting,
         std::vector<uint8_t>& pixels
     )
     {
-        const size_t pixelCount = smoothBuffer.size();
+        const size_t pixelCount = pixelBuffer.size();
 
         for (size_t i = 0; i < pixelCount; ++i)
         {
-            const double smoothSum = smoothBuffer[i];
+            const PixelData& data = pixelBuffer[i];
             const size_t base = i * 3;
 
-            if (smoothSum == INTERIOR_SENTINEL)
+            if (data.smoothIterations == INTERIOR_SENTINEL)
             {
                 pixels[base + 0] = 0;
                 pixels[base + 1] = 0;
@@ -980,13 +1464,26 @@ namespace
                 continue;
             }
 
-            const double brightness = resolveBrightness(smoothSum);
-            const double phase = resolveHuePhase(smoothSum, minInteresting, maxInteresting);
+            const double brightness = resolveBrightness(data.smoothIterations);
+            const double phase = resolveHuePhase(data.smoothIterations, minInteresting, maxInteresting);
             const PaletteColor color = resolveColorFromPhase(phase, brightness);
 
-            pixels[base + 0] = color.r;
-            pixels[base + 1] = color.g;
-            pixels[base + 2] = color.b;
+            // Sombreado pseudo-3D: combina el vector normal (ver
+            // computeLightingNormal) con la luz fija para simular
+            // una superficie con relieve en vez de un degradado
+            // plano — el mismo recuento de escape ya no se ve
+            // idéntico entre dos píxeles vecinos si la estructura
+            // real entre ellos cambia.
+            const double diffuse =
+                data.normalReal * LIGHT_RE + data.normalImag * LIGHT_IM;
+
+            const double lighting = std::clamp(
+                (diffuse + LIGHT_AMBIENT) / (1.0 + LIGHT_AMBIENT), 0.0, 1.0
+            );
+
+            pixels[base + 0] = static_cast<uint8_t>(color.r * lighting);
+            pixels[base + 1] = static_cast<uint8_t>(color.g * lighting);
+            pixels[base + 2] = static_cast<uint8_t>(color.b * lighting);
         }
     }
 }
@@ -1000,10 +1497,11 @@ MandelbrotResult generateMandelbrot(
     const size_t pixelCount =
         static_cast<size_t>(config.width) * config.height;
 
-    // Buffer intermedio: guarda smoothIterations por píxel (o
-    // INTERIOR_SENTINEL) durante el cálculo, antes de saber el
-    // rango real de la escena — ver colorizeBuffer más abajo.
-    std::vector<double> smoothBuffer(pixelCount);
+    // Buffer intermedio: guarda smoothIterations (o
+    // INTERIOR_SENTINEL) y el vector normal por píxel durante el
+    // cálculo, antes de saber el rango real de la escena — ver
+    // colorizeBuffer más abajo.
+    std::vector<PixelData> pixelBuffer(pixelCount);
     std::vector<uint8_t> pixels(pixelCount * 3);
 
     // --------------------------------------------------------
@@ -1037,16 +1535,27 @@ MandelbrotResult generateMandelbrot(
         const ReferenceOrbit orbit =
             computeReferenceOrbit(centerX, centerY, config.maxIterations);
 
+        // Peor caso de dc para todo el fotograma: la esquina más
+        // lejana del centro (ver "Series approximation"). Si la
+        // serie es válida ahí, es válida en cualquier píxel más
+        // cercano al centro.
+        const double aspectRatio =
+            static_cast<double>(config.width) / static_cast<double>(config.height);
+
+        const int skipIterations = computeSeriesApproxSkip(
+            orbit, config.scale * aspectRatio, config.scale, config.maxIterations
+        );
+
         runPerturbationGeneration(
-            config, centerX, centerY, orbit,
-            threadCount, smoothBuffer, partials, cancelFlag
+            config, centerX, centerY, orbit, skipIterations,
+            threadCount, pixelBuffer, partials, cancelFlag
         );
     }
     else
     {
         runGeneration<double>(
             config, approx(config.centerX), approx(config.centerY),
-            threadCount, smoothBuffer, partials, cancelFlag
+            threadCount, pixelBuffer, partials, cancelFlag
         );
     }
 
@@ -1079,7 +1588,7 @@ MandelbrotResult generateMandelbrot(
 
     updateColorRange(config.scale, rawMinInteresting, rawMaxInteresting, minInteresting, maxInteresting);
 
-    colorizeBuffer(smoothBuffer, minInteresting, maxInteresting, pixels);
+    colorizeBuffer(pixelBuffer, minInteresting, maxInteresting, pixels);
 
     const double totalPixels =
         static_cast<double>(config.width) * config.height;

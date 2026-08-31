@@ -1,8 +1,10 @@
 #include "renderer.hpp"
+#include "overlayfont.hpp"
 
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
 
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <string>
@@ -99,6 +101,35 @@ namespace
             fragColor = mix(previous, current, uBlend);
         }
     )GLSL";
+
+    // Shader mínimo para el overlay de diagnóstico (ver
+    // overlayfont.hpp): geometría ya en NDC, sin textura, un solo
+    // color plano por draw call (fondo semitransparente, luego
+    // texto encima con otro color) — no hace falta más para dibujar
+    // rectángulos sólidos.
+    const char* OVERLAY_VERTEX_SHADER_SOURCE = R"GLSL(
+        #version 330 core
+
+        layout(location = 0) in vec2 aPosition;
+
+        void main()
+        {
+            gl_Position = vec4(aPosition, 0.0, 1.0);
+        }
+    )GLSL";
+
+    const char* OVERLAY_FRAGMENT_SHADER_SOURCE = R"GLSL(
+        #version 330 core
+
+        out vec4 fragColor;
+
+        uniform vec4 uColor;
+
+        void main()
+        {
+            fragColor = uColor;
+        }
+    )GLSL";
 }
 
 
@@ -107,6 +138,8 @@ Renderer::Renderer(int width, int height)
       textureHeight_(height),
       previousWidth_(width),
       previousHeight_(height),
+      screenWidth_(width),
+      screenHeight_(height),
       texture_(0),
       previousTexture_(0),
       vao_(0),
@@ -115,7 +148,11 @@ Renderer::Renderer(int width, int height)
       textureUniformLocation_(-1),
       previousTextureUniformLocation_(-1),
       blendUniformLocation_(-1),
-      zoomFactorUniformLocation_(-1)
+      zoomFactorUniformLocation_(-1),
+      overlayVao_(0),
+      overlayVbo_(0),
+      overlayShaderProgram_(0),
+      overlayColorUniformLocation_(-1)
 {
     // --------------------------------------------------------
     // Crear texturas OpenGL
@@ -272,7 +309,7 @@ Renderer::Renderer(int width, int height)
     // dibuja, así que esto no es opcional.
     // --------------------------------------------------------
 
-    shaderProgram_ = createProgram();
+    shaderProgram_ = createProgram(VERTEX_SHADER_SOURCE, FRAGMENT_SHADER_SOURCE);
 
     textureUniformLocation_ = glGetUniformLocation(
         shaderProgram_,
@@ -293,6 +330,49 @@ Renderer::Renderer(int width, int height)
         shaderProgram_,
         "uZoomFactor"
     );
+
+
+    // --------------------------------------------------------
+    // Overlay de diagnóstico (ver drawOverlay): VAO/VBO propio,
+    // position-only y de tamaño variable (se resube cada
+    // fotograma con glBufferData, GL_DYNAMIC_DRAW) porque el
+    // texto cambia todo el tiempo (magnificación y coordenadas).
+    // --------------------------------------------------------
+
+    glGenVertexArrays(1, &overlayVao_);
+    glBindVertexArray(overlayVao_);
+
+    glGenBuffers(1, &overlayVbo_);
+    glBindBuffer(GL_ARRAY_BUFFER, overlayVbo_);
+
+    glVertexAttribPointer(
+        0,
+        2,
+        GL_FLOAT,
+        GL_FALSE,
+        2 * sizeof(float),
+        reinterpret_cast<void*>(0)
+    );
+
+    glEnableVertexAttribArray(0);
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindVertexArray(0);
+
+    overlayShaderProgram_ = createProgram(OVERLAY_VERTEX_SHADER_SOURCE, OVERLAY_FRAGMENT_SHADER_SOURCE);
+
+    overlayColorUniformLocation_ = glGetUniformLocation(
+        overlayShaderProgram_,
+        "uColor"
+    );
+
+    // El shader del fractal siempre escribe alpha=1 (una textura
+    // GL_RGB no tiene canal alfa propio, texture() la completa en
+    // 1.0), así que dejar el blending habilitado todo el tiempo no
+    // le cambia nada a ese draw call — evita tener que prenderlo y
+    // apagarlo cada fotograma solo para el overlay.
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 }
 
 
@@ -321,6 +401,21 @@ Renderer::~Renderer()
     if (shaderProgram_ != 0)
     {
         glDeleteProgram(shaderProgram_);
+    }
+
+    if (overlayVbo_ != 0)
+    {
+        glDeleteBuffers(1, &overlayVbo_);
+    }
+
+    if (overlayVao_ != 0)
+    {
+        glDeleteVertexArrays(1, &overlayVao_);
+    }
+
+    if (overlayShaderProgram_ != 0)
+    {
+        glDeleteProgram(overlayShaderProgram_);
     }
 }
 
@@ -351,13 +446,13 @@ unsigned int Renderer::compileShader(unsigned int type, const char* source)
 }
 
 
-unsigned int Renderer::createProgram()
+unsigned int Renderer::createProgram(const char* vertexSource, const char* fragmentSource)
 {
     const unsigned int vertexShader =
-        compileShader(GL_VERTEX_SHADER, VERTEX_SHADER_SOURCE);
+        compileShader(GL_VERTEX_SHADER, vertexSource);
 
     const unsigned int fragmentShader =
-        compileShader(GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SOURCE);
+        compileShader(GL_FRAGMENT_SHADER, fragmentSource);
 
     const unsigned int program = glCreateProgram();
 
@@ -503,7 +598,12 @@ void Renderer::beginTransition()
 }
 
 
-void Renderer::render(float blend, float zoomFactor)
+void Renderer::render(
+    float blend,
+    float zoomFactor,
+    const std::string& overlayLine1,
+    const std::string& overlayLine2
+)
 {
     // --------------------------------------------------------
     // Limpiar pantalla
@@ -567,5 +667,105 @@ void Renderer::render(float blend, float zoomFactor)
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, 0);
 
+    glUseProgram(0);
+
+    drawOverlay(overlayLine1, overlayLine2);
+}
+
+
+void Renderer::drawOverlay(const std::string& line1, const std::string& line2)
+{
+    if (line1.empty() && line2.empty())
+    {
+        return;
+    }
+
+    using namespace overlayfont;
+
+    constexpr float MARGIN_PX = 14.0f;
+    constexpr float GLYPH_HEIGHT_PX = 15.0f;
+    constexpr float LINE_SPACING_PX = 8.0f;
+    constexpr float PADDING_PX = 8.0f;
+
+    // line1 abajo, line2 arriba de esa — ambas ancladas a la
+    // esquina inferior izquierda de la pantalla.
+    const float line1OriginY = MARGIN_PX;
+
+    const float line2OriginY = line2.empty()
+        ? line1OriginY
+        : line1OriginY + GLYPH_HEIGHT_PX + LINE_SPACING_PX;
+
+    std::vector<float> textVerticesPixels;
+
+    const float width1 = appendLine(line1, MARGIN_PX, line1OriginY, GLYPH_HEIGHT_PX, textVerticesPixels);
+    const float width2 = appendLine(line2, MARGIN_PX, line2OriginY, GLYPH_HEIGHT_PX, textVerticesPixels);
+
+    const float maxWidth = std::max(width1, width2);
+
+    const float topY = (line2.empty() ? line1OriginY : line2OriginY) + GLYPH_HEIGHT_PX;
+
+    std::vector<float> bgVerticesPixels;
+
+    {
+        const float x0 = MARGIN_PX - PADDING_PX;
+        const float y0 = line1OriginY - PADDING_PX;
+        const float x1 = MARGIN_PX + maxWidth + PADDING_PX;
+        const float y1 = topY + PADDING_PX;
+
+        const float quad[12] =
+        {
+            x0, y0,  x1, y0,  x1, y1,
+            x0, y0,  x1, y1,  x0, y1
+        };
+
+        bgVerticesPixels.insert(bgVerticesPixels.end(), quad, quad + 12);
+    }
+
+    // Espacio de píxeles (origen abajo-izquierda, Y hacia arriba,
+    // igual convención que overlayfont.hpp) -> NDC: un escalado
+    // lineal directo, sin invertir ningún eje.
+    const auto toNdc = [this](std::vector<float>& vertices)
+    {
+        for (size_t i = 0; i + 1 < vertices.size(); i += 2)
+        {
+            vertices[i] = -1.0f + 2.0f * vertices[i] / static_cast<float>(screenWidth_);
+            vertices[i + 1] = -1.0f + 2.0f * vertices[i + 1] / static_cast<float>(screenHeight_);
+        }
+    };
+
+    toNdc(bgVerticesPixels);
+    toNdc(textVerticesPixels);
+
+    glUseProgram(overlayShaderProgram_);
+    glBindVertexArray(overlayVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, overlayVbo_);
+
+    // Fondo semitransparente: legibilidad sobre cualquier color que
+    // tenga el fractal debajo en ese punto.
+    glBufferData(
+        GL_ARRAY_BUFFER,
+        static_cast<long long>(bgVerticesPixels.size() * sizeof(float)),
+        bgVerticesPixels.data(),
+        GL_DYNAMIC_DRAW
+    );
+
+    glUniform4f(overlayColorUniformLocation_, 0.0f, 0.0f, 0.0f, 0.45f);
+    glDrawArrays(GL_TRIANGLES, 0, static_cast<int>(bgVerticesPixels.size() / 2));
+
+    if (!textVerticesPixels.empty())
+    {
+        glBufferData(
+            GL_ARRAY_BUFFER,
+            static_cast<long long>(textVerticesPixels.size() * sizeof(float)),
+            textVerticesPixels.data(),
+            GL_DYNAMIC_DRAW
+        );
+
+        glUniform4f(overlayColorUniformLocation_, 0.55f, 0.85f, 1.0f, 0.85f);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<int>(textVerticesPixels.size() / 2));
+    }
+
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindVertexArray(0);
     glUseProgram(0);
 }

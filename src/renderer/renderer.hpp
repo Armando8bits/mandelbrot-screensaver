@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 class Renderer
@@ -41,17 +42,40 @@ public:
     // zoom aproximado disimula esa espera continuando el
     // movimiento en vez de dejar la imagen congelada y saltar de
     // golpe cuando por fin llega el fotograma nuevo.
-    void render(float blend = 1.0f, float zoomFactor = 1.0f);
+    //
+    // overlayLine1/overlayLine2: si no están vacías, se dibujan
+    // como un HUD mínimo en la esquina inferior izquierda (ver
+    // overlayfont.hpp) — magnificación actual y coordenadas del
+    // centro, pensado para un público con formación técnica que
+    // quiera saber "qué tan profundo" y "dónde" está la cámara.
+    // Vacío = no dibuja nada.
+    void render(
+        float blend = 1.0f,
+        float zoomFactor = 1.0f,
+        const std::string& overlayLine1 = "",
+        const std::string& overlayLine2 = ""
+    );
 
 private:
     unsigned int compileShader(unsigned int type, const char* source);
-    unsigned int createProgram();
+    unsigned int createProgram(const char* vertexSource, const char* fragmentSource);
+    void drawOverlay(const std::string& line1, const std::string& line2);
 
     int textureWidth_;
     int textureHeight_;
 
     int previousWidth_;
     int previousHeight_;
+
+    // Resolución real de la ventana/framebuffer, fija desde la
+    // construcción: a diferencia de textureWidth_/textureHeight_
+    // (la resolución INTERNA del fractal, que baja dinámicamente
+    // bajo presión de rendimiento, ver renderScale en main.cpp),
+    // esto es lo que hace falta para posicionar el overlay en
+    // espacio de pantalla sin que se mueva o reescale con esos
+    // cambios.
+    int screenWidth_;
+    int screenHeight_;
 
     unsigned int texture_;
     unsigned int previousTexture_;
@@ -63,4 +87,9 @@ private:
     int previousTextureUniformLocation_;
     int blendUniformLocation_;
     int zoomFactorUniformLocation_;
+
+    unsigned int overlayVao_;
+    unsigned int overlayVbo_;
+    unsigned int overlayShaderProgram_;
+    int overlayColorUniformLocation_;
 };

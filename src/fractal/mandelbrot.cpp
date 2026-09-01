@@ -416,35 +416,61 @@ namespace
         std::vector<std::array<double, SA_ORDER>> saImag;
     };
 
-    ReferenceOrbit computeReferenceOrbit(
+    // Estado "en curso" de la iteración de la órbita de referencia:
+    // lo que hace falta guardar para poder CONTINUAR la recurrencia
+    // en una llamada futura en vez de recalcularla desde cero (ver
+    // ReferenceOrbitCache más abajo). zx/zy es Z_n en BigFloat;
+    // saReal/saImag son los coeficientes de la serie en el mismo
+    // punto (ver ReferenceOrbit).
+    struct ReferenceOrbitState
+    {
+        BigFloat zx;
+        BigFloat zy;
+        std::array<double, SA_ORDER> saReal{};
+        std::array<double, SA_ORDER> saImag{};
+
+        // Una vez que la órbita escapa (|Z_n|²>4), la secuencia
+        // está completa para siempre: Z_n es determinística dado
+        // el centro, así que ningún maxIterations futuro (más alto)
+        // puede agregarle nada. Evita seguir "extendiendo" algo que
+        // ya no tiene más pasos que dar.
+        bool terminated = false;
+    };
+
+    // Agrega a `orbit` los pasos que falten entre su longitud
+    // actual y `maxIterations`, continuando desde `state` (en vez
+    // de arrancar zx=zy=0 cada vez) — ver el comentario extenso
+    // junto a ReferenceOrbitCache sobre por qué esto es válido.
+    void extendReferenceOrbit(
+        ReferenceOrbit& orbit,
+        ReferenceOrbitState& state,
         const BigFloat& centerX,
         const BigFloat& centerY,
         int maxIterations
     )
     {
-        ReferenceOrbit orbit;
-        orbit.zReal.reserve(maxIterations);
-        orbit.zImag.reserve(maxIterations);
-        orbit.saReal.reserve(maxIterations);
-        orbit.saImag.reserve(maxIterations);
+        if (state.terminated)
+        {
+            return;
+        }
 
-        BigFloat zx;
-        BigFloat zy;
+        const int startI = static_cast<int>(orbit.zReal.size());
 
-        // Coeficientes de la serie, acumulados en double normal: no
-        // necesitan más precisión que dz mismo (ver el comentario
-        // junto a ReferenceOrbit sobre por qué dz alcanza con
-        // double).
-        std::array<double, SA_ORDER> saReal{};
-        std::array<double, SA_ORDER> saImag{};
+        if (startI == 0)
+        {
+            orbit.zReal.reserve(maxIterations);
+            orbit.zImag.reserve(maxIterations);
+            orbit.saReal.reserve(maxIterations);
+            orbit.saImag.reserve(maxIterations);
+        }
 
-        for (int i = 0; i < maxIterations; ++i)
+        for (int i = startI; i < maxIterations; ++i)
         {
             // Z_n (antes de este paso) para la recurrencia de los
             // coeficientes — misma idea que zFullRealOld en
             // computeEscapePerturbation.
-            const double zxOld = zx.toDouble();
-            const double zyOld = zy.toDouble();
+            const double zxOld = state.zx.toDouble();
+            const double zyOld = state.zy.toDouble();
 
             // X_k(n+1) = 2·Z_n·X_k(n) + [k=0] + Σ_{i=0}^{k-1} X_i(n)·X_{k-1-i}(n),
             // donde X_k es el coeficiente de dc^(k+1). La suma es
@@ -464,41 +490,126 @@ namespace
                 for (int i = 0; i < k; ++i)
                 {
                     const int j = k - 1 - i;
-                    convReal += saReal[i] * saReal[j] - saImag[i] * saImag[j];
-                    convImag += saReal[i] * saImag[j] + saImag[i] * saReal[j];
+                    convReal += state.saReal[i] * state.saReal[j] - state.saImag[i] * state.saImag[j];
+                    convImag += state.saReal[i] * state.saImag[j] + state.saImag[i] * state.saReal[j];
                 }
 
-                newSaReal[k] = 2.0 * (zxOld * saReal[k] - zyOld * saImag[k]) + convReal;
-                newSaImag[k] = 2.0 * (zxOld * saImag[k] + zyOld * saReal[k]) + convImag;
+                newSaReal[k] = 2.0 * (zxOld * state.saReal[k] - zyOld * state.saImag[k]) + convReal;
+                newSaImag[k] = 2.0 * (zxOld * state.saImag[k] + zyOld * state.saReal[k]) + convImag;
             }
 
             newSaReal[0] += 1.0;
 
-            saReal = newSaReal;
-            saImag = newSaImag;
+            state.saReal = newSaReal;
+            state.saImag = newSaImag;
 
-            const BigFloat newZx = zx * zx - zy * zy + centerX;
-            const BigFloat newZy = (zx * zy + zx * zy) + centerY;
+            const BigFloat newZx = state.zx * state.zx - state.zy * state.zy + centerX;
+            const BigFloat newZy = (state.zx * state.zy + state.zx * state.zy) + centerY;
 
-            zx = newZx;
-            zy = newZy;
+            state.zx = newZx;
+            state.zy = newZy;
 
-            const double zxd = zx.toDouble();
-            const double zyd = zy.toDouble();
+            const double zxd = state.zx.toDouble();
+            const double zyd = state.zy.toDouble();
 
             orbit.zReal.push_back(zxd);
             orbit.zImag.push_back(zyd);
-            orbit.saReal.push_back(saReal);
-            orbit.saImag.push_back(saImag);
+            orbit.saReal.push_back(state.saReal);
+            orbit.saImag.push_back(state.saImag);
 
             if (zxd * zxd + zyd * zyd > 4.0)
             {
+                state.terminated = true;
                 break;
             }
         }
+    }
 
+    // Calcula la órbita de referencia completa desde cero. Usada
+    // por quien necesite una órbita aislada (los tests standalone
+    // que incluyen este archivo) y como base de
+    // ReferenceOrbitCache::getOrbit más abajo, que además la cachea
+    // entre llamadas.
+    ReferenceOrbit computeReferenceOrbit(
+        const BigFloat& centerX,
+        const BigFloat& centerY,
+        int maxIterations
+    )
+    {
+        ReferenceOrbit orbit;
+        ReferenceOrbitState state;
+        extendReferenceOrbit(orbit, state, centerX, centerY, maxIterations);
         return orbit;
     }
+
+    // --------------------------------------------------------
+    // Caché de la órbita de referencia entre fotogramas
+    //
+    // El centro de la cámara (config.centerX/Y) se mantiene EXACTO
+    // durante todo el descenso de un mismo eslabón de la cadena de
+    // waypoints — solo cambia en la transición de ~2s entre
+    // eslabones (ver WAYPOINT_TRANSITION_DURATION_SECONDS en
+    // main.cpp). Mientras no cambie, la órbita ya calculada sigue
+    // siendo exactamente válida: Z_n es una secuencia determinística
+    // que depende solo del centro, nunca de maxIterations. Sin este
+    // caché, cada fotograma recalculaba en BigFloat TODA la órbita
+    // desde cero aunque maxIterations solo hubiera crecido un
+    // puñado de pasos desde el fotograma anterior — con el centro
+    // fijo, extenderla reduce ese costo a esos pocos pasos nuevos
+    // (y a cero, una vez que la órbita ya escapó: ver
+    // ReferenceOrbitState::terminated).
+    //
+    // Acotado por diseño: MAX_ITERATIONS_CAP (main.cpp) es el techo
+    // de maxIterations, así que la órbita cacheada nunca crece más
+    // allá de esa longitud fija — no hay crecimiento sin límite. Y
+    // en cuanto el centro pedido no coincide bit a bit con el
+    // cacheado, se descarta todo el estado y se arranca de cero: la
+    // órbita de un centro nunca se reusa para otro.
+    //
+    // Sin sincronización: generateMandelbrot se llama siempre
+    // secuencialmente desde el único hilo de fondo de FractalWorker
+    // (main.cpp), nunca en paralelo — un caché a nivel de módulo es
+    // seguro.
+    // --------------------------------------------------------
+
+    class ReferenceOrbitCache
+    {
+    public:
+        const ReferenceOrbit& getOrbit(
+            const DoubleDouble& centerXDD,
+            const DoubleDouble& centerYDD,
+            const BigFloat& centerX,
+            const BigFloat& centerY,
+            int maxIterations
+        )
+        {
+            const bool sameCenter =
+                valid_ &&
+                centerXDD.hi == centerX_.hi && centerXDD.lo == centerX_.lo &&
+                centerYDD.hi == centerY_.hi && centerYDD.lo == centerY_.lo;
+
+            if (!sameCenter)
+            {
+                centerX_ = centerXDD;
+                centerY_ = centerYDD;
+                valid_ = true;
+                orbit_ = ReferenceOrbit{};
+                state_ = ReferenceOrbitState{};
+            }
+
+            extendReferenceOrbit(orbit_, state_, centerX, centerY, maxIterations);
+
+            return orbit_;
+        }
+
+    private:
+        DoubleDouble centerX_{};
+        DoubleDouble centerY_{};
+        bool valid_ = false;
+
+        ReferenceOrbit orbit_;
+        ReferenceOrbitState state_;
+    };
 
     // --------------------------------------------------------
     // Series approximation (SA)
@@ -1635,8 +1746,15 @@ MandelbrotResult generateMandelbrot(
         const BigFloat centerX = BigFloat::fromDoubleDouble(config.centerX);
         const BigFloat centerY = BigFloat::fromDoubleDouble(config.centerY);
 
-        const ReferenceOrbit orbit =
-            computeReferenceOrbit(centerX, centerY, config.maxIterations);
+        // Vive para toda la duración del proceso, no por llamada:
+        // es lo que le permite reconocer que el centro no cambió
+        // respecto al fotograma anterior y extender en vez de
+        // recalcular (ver ReferenceOrbitCache).
+        static ReferenceOrbitCache referenceOrbitCache;
+
+        const ReferenceOrbit& orbit = referenceOrbitCache.getOrbit(
+            config.centerX, config.centerY, centerX, centerY, config.maxIterations
+        );
 
         // Peor caso de dc para todo el fotograma: la esquina más
         // lejana del centro (ver "Series approximation"). Si la

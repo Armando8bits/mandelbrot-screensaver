@@ -4,6 +4,7 @@
 #include "../errorlog.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -384,22 +385,35 @@ namespace
     // pero correcto, y son una minoría de píxeles.
     // --------------------------------------------------------
 
+    // Orden de la serie de Taylor de dz_n en función de dc (ver
+    // "Series approximation" más abajo): cuántos coeficientes
+    // (dc¹ hasta dc^SA_ORDER) se llevan por iteración de la órbita
+    // de referencia. Subido de 3 a 8: con más términos, la serie
+    // sigue siendo válida (el término de mayor orden sigue siendo
+    // despreciable frente al lineal) durante más iteraciones antes
+    // de cortar, así que se puede saltar bien más pasos por píxel
+    // sin perder precisión — baja el costo REAL por píxel en vez
+    // de solo la resolución mostrada. Calcular/evaluar más
+    // coeficientes cuesta O(SA_ORDER²) por iteración de la órbita
+    // de referencia (la convolución del cuadrado de la serie, ver
+    // computeReferenceOrbit) — una sola vez por fotograma, no por
+    // píxel — insignificante comparado con ahorrarse miles de
+    // iteraciones en cada uno de los millones de píxeles del
+    // fotograma.
+    constexpr int SA_ORDER = 8;
+
     struct ReferenceOrbit
     {
         std::vector<double> zReal;
         std::vector<double> zImag;
 
-        // Coeficientes A,B,C (complejos) de la serie de Taylor de
-        // dz_n en función de dc — ver "Series approximation" más
-        // abajo. Misma indexación que zReal/zImag: el índice k
-        // corresponde a la iteración k+1 (dz_{k+1} ≈ A[k]·dc +
-        // B[k]·dc² + C[k]·dc³).
-        std::vector<double> aReal;
-        std::vector<double> aImag;
-        std::vector<double> bReal;
-        std::vector<double> bImag;
-        std::vector<double> cReal;
-        std::vector<double> cImag;
+        // Coeficientes de la serie de Taylor de dz_n en función de
+        // dc — ver "Series approximation" más abajo. Misma
+        // indexación que zReal/zImag: el índice n corresponde a la
+        // iteración n+1, y saReal[n][k]/saImag[n][k] es el
+        // coeficiente de dc^(k+1) en dz_{n+1}.
+        std::vector<std::array<double, SA_ORDER>> saReal;
+        std::vector<std::array<double, SA_ORDER>> saImag;
     };
 
     ReferenceOrbit computeReferenceOrbit(
@@ -411,12 +425,8 @@ namespace
         ReferenceOrbit orbit;
         orbit.zReal.reserve(maxIterations);
         orbit.zImag.reserve(maxIterations);
-        orbit.aReal.reserve(maxIterations);
-        orbit.aImag.reserve(maxIterations);
-        orbit.bReal.reserve(maxIterations);
-        orbit.bImag.reserve(maxIterations);
-        orbit.cReal.reserve(maxIterations);
-        orbit.cImag.reserve(maxIterations);
+        orbit.saReal.reserve(maxIterations);
+        orbit.saImag.reserve(maxIterations);
 
         BigFloat zx;
         BigFloat zy;
@@ -425,9 +435,8 @@ namespace
         // necesitan más precisión que dz mismo (ver el comentario
         // junto a ReferenceOrbit sobre por qué dz alcanza con
         // double).
-        double aReal = 0.0, aImag = 0.0;
-        double bReal = 0.0, bImag = 0.0;
-        double cReal = 0.0, cImag = 0.0;
+        std::array<double, SA_ORDER> saReal{};
+        std::array<double, SA_ORDER> saImag{};
 
         for (int i = 0; i < maxIterations; ++i)
         {
@@ -437,25 +446,36 @@ namespace
             const double zxOld = zx.toDouble();
             const double zyOld = zy.toDouble();
 
-            // A_{n+1} = 2·Z_n·A_n + 1
-            const double newAReal = 2.0 * (zxOld * aReal - zyOld * aImag) + 1.0;
-            const double newAImag = 2.0 * (zxOld * aImag + zyOld * aReal);
+            // X_k(n+1) = 2·Z_n·X_k(n) + [k=0] + Σ_{i=0}^{k-1} X_i(n)·X_{k-1-i}(n),
+            // donde X_k es el coeficiente de dc^(k+1). La suma es
+            // la convolución de dz_n consigo mismo (el término
+            // dz_n² de la recurrencia z_{n+1}=z_n²+c aplicada a
+            // z_n=Z_n+dz_n): el coeficiente de dc^(k+1) en dz_n² es
+            // exactamente esa convolución, porque dz_n² multiplica
+            // cada par de potencias dc^(i+1)·dc^(j+1) con i+j=k-1.
+            std::array<double, SA_ORDER> newSaReal;
+            std::array<double, SA_ORDER> newSaImag;
 
-            // B_{n+1} = 2·Z_n·B_n + A_n²
-            const double aSqReal = aReal * aReal - aImag * aImag;
-            const double aSqImag = 2.0 * aReal * aImag;
-            const double newBReal = 2.0 * (zxOld * bReal - zyOld * bImag) + aSqReal;
-            const double newBImag = 2.0 * (zxOld * bImag + zyOld * bReal) + aSqImag;
+            for (int k = 0; k < SA_ORDER; ++k)
+            {
+                double convReal = 0.0;
+                double convImag = 0.0;
 
-            // C_{n+1} = 2·Z_n·C_n + 2·A_n·B_n
-            const double abReal = 2.0 * (aReal * bReal - aImag * bImag);
-            const double abImag = 2.0 * (aReal * bImag + aImag * bReal);
-            const double newCReal = 2.0 * (zxOld * cReal - zyOld * cImag) + abReal;
-            const double newCImag = 2.0 * (zxOld * cImag + zyOld * cReal) + abImag;
+                for (int i = 0; i < k; ++i)
+                {
+                    const int j = k - 1 - i;
+                    convReal += saReal[i] * saReal[j] - saImag[i] * saImag[j];
+                    convImag += saReal[i] * saImag[j] + saImag[i] * saReal[j];
+                }
 
-            aReal = newAReal; aImag = newAImag;
-            bReal = newBReal; bImag = newBImag;
-            cReal = newCReal; cImag = newCImag;
+                newSaReal[k] = 2.0 * (zxOld * saReal[k] - zyOld * saImag[k]) + convReal;
+                newSaImag[k] = 2.0 * (zxOld * saImag[k] + zyOld * saReal[k]) + convImag;
+            }
+
+            newSaReal[0] += 1.0;
+
+            saReal = newSaReal;
+            saImag = newSaImag;
 
             const BigFloat newZx = zx * zx - zy * zy + centerX;
             const BigFloat newZy = (zx * zy + zx * zy) + centerY;
@@ -468,12 +488,8 @@ namespace
 
             orbit.zReal.push_back(zxd);
             orbit.zImag.push_back(zyd);
-            orbit.aReal.push_back(aReal);
-            orbit.aImag.push_back(aImag);
-            orbit.bReal.push_back(bReal);
-            orbit.bImag.push_back(bImag);
-            orbit.cReal.push_back(cReal);
-            orbit.cImag.push_back(cImag);
+            orbit.saReal.push_back(saReal);
+            orbit.saImag.push_back(saImag);
 
             if (zxd * zxd + zyd * zyd > 4.0)
             {
@@ -491,8 +507,8 @@ namespace
     // fotograma, comunes a todos ellos mientras dc (el offset del
     // píxel respecto al centro) siga siendo chico: en vez de
     // arrancar dz en 0 e iterar paso a paso desde n=0, se evalúa la
-    // serie de Taylor de dz_n en dc (coeficientes A,B,C de
-    // ReferenceOrbit, calculados una sola vez por fotograma junto
+    // serie de Taylor de dz_n en dc a orden SA_ORDER (coeficientes
+    // de ReferenceOrbit, calculados una sola vez por fotograma junto
     // con la órbita de referencia) y recién se arranca la iteración
     // normal por perturbación en n=S. Es la misma técnica que usan
     // los renderizadores de zoom profundo "serios" (Kalles
@@ -505,10 +521,10 @@ namespace
     // se busca, con el dc de la esquina más lejana del centro (el
     // peor caso de todo el fotograma — si la serie es válida ahí,
     // es válida en cualquier punto más cercano al centro), el mayor
-    // S tal que el término cúbico siga siendo despreciable frente
-    // al lineal. SA_TOLERANCE es deliberadamente estricto: prioriza
-    // no saltear nada antes que arriesgar un resultado incorrecto
-    // por una aproximación dudosa.
+    // S tal que el término de mayor orden (dc^SA_ORDER) siga siendo
+    // despreciable frente al lineal. SA_TOLERANCE es deliberadamente
+    // estricto: prioriza no saltear nada antes que arriesgar un
+    // resultado incorrecto por una aproximación dudosa.
     // --------------------------------------------------------
 
     constexpr double SA_TOLERANCE = 1e-9;
@@ -528,26 +544,49 @@ namespace
         const int refLength = static_cast<int>(orbit.zReal.size());
         const int searchLimit = std::min(refLength, maxIterations);
 
-        const double dc2Real = cornerDcReal * cornerDcReal - cornerDcImag * cornerDcImag;
-        const double dc2Imag = 2.0 * cornerDcReal * cornerDcImag;
+        // dc^SA_ORDER de la esquina (el término de mayor orden que
+        // la serie trunca), para comparar contra el término lineal
+        // más abajo.
+        double dcPowReal = cornerDcReal;
+        double dcPowImag = cornerDcImag;
 
-        const double dc3Real = dc2Real * cornerDcReal - dc2Imag * cornerDcImag;
-        const double dc3Imag = dc2Real * cornerDcImag + dc2Imag * cornerDcReal;
+        for (int p = 1; p < SA_ORDER; ++p)
+        {
+            const double newReal = dcPowReal * cornerDcReal - dcPowImag * cornerDcImag;
+            const double newImag = dcPowReal * cornerDcImag + dcPowImag * cornerDcReal;
+            dcPowReal = newReal;
+            dcPowImag = newImag;
+        }
 
         int safeSkip = 0;
 
         for (int n = 0; n < searchLimit; ++n)
         {
-            const double term1Real = orbit.aReal[n] * cornerDcReal - orbit.aImag[n] * cornerDcImag;
-            const double term1Imag = orbit.aReal[n] * cornerDcImag + orbit.aImag[n] * cornerDcReal;
+            const double term1Real = orbit.saReal[n][0] * cornerDcReal - orbit.saImag[n][0] * cornerDcImag;
+            const double term1Imag = orbit.saReal[n][0] * cornerDcImag + orbit.saImag[n][0] * cornerDcReal;
 
-            const double term3Real = orbit.cReal[n] * dc3Real - orbit.cImag[n] * dc3Imag;
-            const double term3Imag = orbit.cReal[n] * dc3Imag + orbit.cImag[n] * dc3Real;
+            const double termHighReal =
+                orbit.saReal[n][SA_ORDER - 1] * dcPowReal - orbit.saImag[n][SA_ORDER - 1] * dcPowImag;
+            const double termHighImag =
+                orbit.saReal[n][SA_ORDER - 1] * dcPowImag + orbit.saImag[n][SA_ORDER - 1] * dcPowReal;
 
             const double term1Mag = std::sqrt(term1Real * term1Real + term1Imag * term1Imag);
-            const double term3Mag = std::sqrt(term3Real * term3Real + term3Imag * term3Imag);
+            const double termHighMag = std::sqrt(termHighReal * termHighReal + termHighImag * termHighImag);
 
-            if (term3Mag > SA_TOLERANCE * std::max(term1Mag, 1e-300))
+            // Los coeficientes de orden alto crecen mucho más rápido
+            // que los de orden bajo (cada uno se realimenta de
+            // productos de los anteriores — ver computeReferenceOrbit),
+            // así que pueden desbordar un double bastante antes que
+            // Z o que los coeficientes de orden 1. Si eso pasa, la
+            // comparación de abajo con NaN/Inf sería falsa (nunca
+            // mayor que nada) y seguiría extendiendo el salto sobre
+            // una región ya inválida — cortar acá lo evita.
+            if (!std::isfinite(term1Mag) || !std::isfinite(termHighMag))
+            {
+                break;
+            }
+
+            if (termHighMag > SA_TOLERANCE * std::max(term1Mag, 1e-300))
             {
                 break;
             }
@@ -646,36 +685,43 @@ namespace
             // fotograma.
             const int s = skipIterations;
 
-            const double aReal = orbit.aReal[s - 1];
-            const double aImag = orbit.aImag[s - 1];
-            const double bReal = orbit.bReal[s - 1];
-            const double bImag = orbit.bImag[s - 1];
-            const double cReal = orbit.cReal[s - 1];
-            const double cImag = orbit.cImag[s - 1];
+            const std::array<double, SA_ORDER>& sa = orbit.saReal[s - 1];
+            const std::array<double, SA_ORDER>& saIm = orbit.saImag[s - 1];
 
-            const double dc2Real = dcReal * dcReal - dcImag * dcImag;
-            const double dc2Imag = 2.0 * dcReal * dcImag;
+            // Evalúa dz_S(dc) = Σ_k sa[k]·dc^(k+1) por Horner (mismo
+            // resultado que expandir cada potencia de dc por
+            // separado, con O(SA_ORDER) multiplicaciones complejas
+            // en vez de precalcular dc², dc³, ... una por una) y, en
+            // paralelo, su derivada d(dz_S)/d(dc) = Σ_k (k+1)·sa[k]·dc^k
+            // — ver "Sombreado pseudo-3D" junto a
+            // computeLightingNormal: da la derivada correcta en el
+            // punto de salto sin necesitar una serie aparte solo
+            // para la iluminación.
+            double accReal = sa[SA_ORDER - 1];
+            double accImag = saIm[SA_ORDER - 1];
 
-            const double dc3Real = dc2Real * dcReal - dc2Imag * dcImag;
-            const double dc3Imag = dc2Real * dcImag + dc2Imag * dcReal;
+            double accDReal = static_cast<double>(SA_ORDER) * sa[SA_ORDER - 1];
+            double accDImag = static_cast<double>(SA_ORDER) * saIm[SA_ORDER - 1];
 
-            dzReal = (aReal * dcReal - aImag * dcImag)
-                   + (bReal * dc2Real - bImag * dc2Imag)
-                   + (cReal * dc3Real - cImag * dc3Imag);
+            for (int k = SA_ORDER - 2; k >= 0; --k)
+            {
+                const double newAccReal = accReal * dcReal - accImag * dcImag + sa[k];
+                const double newAccImag = accReal * dcImag + accImag * dcReal + saIm[k];
+                accReal = newAccReal;
+                accImag = newAccImag;
 
-            dzImag = (aReal * dcImag + aImag * dcReal)
-                   + (bReal * dc2Imag + bImag * dc2Real)
-                   + (cReal * dc3Imag + cImag * dc3Real);
+                const double coeff = static_cast<double>(k + 1);
+                const double newAccDReal = accDReal * dcReal - accDImag * dcImag + coeff * sa[k];
+                const double newAccDImag = accDReal * dcImag + accDImag * dcReal + coeff * saIm[k];
+                accDReal = newAccDReal;
+                accDImag = newAccDImag;
+            }
 
-            // D_S = d(dz_S)/d(dc) = A_S + 2·B_S·dc + 3·C_S·dc²:
-            // derivada de la serie evaluada en este dc, da la
-            // derivada correcta en el punto de salto sin necesitar
-            // una serie aparte solo para la iluminación.
-            dr = aReal + 2.0 * (bReal * dcReal - bImag * dcImag)
-               + 3.0 * (cReal * dc2Real - cImag * dc2Imag);
+            dzReal = accReal * dcReal - accImag * dcImag;
+            dzImag = accReal * dcImag + accImag * dcReal;
 
-            di = aImag + 2.0 * (bReal * dcImag + bImag * dcReal)
-               + 3.0 * (cReal * dc2Imag + cImag * dc2Real);
+            dr = accDReal;
+            di = accDImag;
 
             zr = orbit.zReal[s - 1];
             zi = orbit.zImag[s - 1];
@@ -1068,8 +1114,12 @@ namespace
                     // hacer que un solo fotograma tarde varios
                     // segundos. El vector normal (ver más abajo) no
                     // se promedia entre submuestras: usa siempre la
-                    // del píxel central, que ya representa bien el
-                    // detalle fino que el relieve quiere resaltar.
+                    // del píxel central. El ruido de alta frecuencia
+                    // que eso deja (normales muy distintas entre
+                    // píxeles vecinos cerca de dinámica caótica) se
+                    // limpia después, en colorizeBuffer (blurNormal),
+                    // con un blur espacial sobre el fotograma
+                    // completo — más barato que promediar acá.
                     if (config.allowSupersampling)
                     {
                         static constexpr double OFFSETS[3][2] =
@@ -1442,8 +1492,58 @@ namespace
     constexpr double LIGHT_IM = 0.70710678118654752440;  // sin(135°)
     constexpr double LIGHT_AMBIENT = 1.5;
 
+    // El vector normal de un solo píxel (z/D en ese punto exacto)
+    // es extremadamente sensible: la dinámica caótica cerca del
+    // borde del conjunto hace que dos píxeles vecinos, con el
+    // mismo recuento de escape, puedan tener normales casi
+    // opuestas. Sin filtrar, eso se ve como "ruido de estática"
+    // — puntitos que brillan o cambian de color de a uno, en vez
+    // de un relieve continuo. Promediar cada normal con sus 8
+    // vecinos (un blur de caja simple, 3x3) antes de combinarla
+    // con la luz elimina ese ruido de alta frecuencia (escala de
+    // un solo píxel) sin aplanar el relieve real, que varía en
+    // una escala mucho más amplia. Los píxeles del interior
+    // (normal centinela {0,0}) participan del promedio sin caso
+    // especial: contribuyen como "sin relieve", que es exactamente
+    // lo correcto justo en el borde sólido del conjunto.
+    LightingNormal blurNormal(const std::vector<PixelData>& pixelBuffer, int width, int height, int px, int py)
+    {
+        double sumRe = 0.0;
+        double sumIm = 0.0;
+        int sampleCount = 0;
+
+        for (int oy = -1; oy <= 1; ++oy)
+        {
+            const int ny = py + oy;
+
+            if (ny < 0 || ny >= height)
+            {
+                continue;
+            }
+
+            for (int ox = -1; ox <= 1; ++ox)
+            {
+                const int nx = px + ox;
+
+                if (nx < 0 || nx >= width)
+                {
+                    continue;
+                }
+
+                const PixelData& neighbor = pixelBuffer[static_cast<size_t>(ny) * width + nx];
+                sumRe += neighbor.normalReal;
+                sumIm += neighbor.normalImag;
+                ++sampleCount;
+            }
+        }
+
+        return LightingNormal{sumRe / sampleCount, sumIm / sampleCount};
+    }
+
     void colorizeBuffer(
         const std::vector<PixelData>& pixelBuffer,
+        int width,
+        int height,
         double minInteresting,
         double maxInteresting,
         std::vector<uint8_t>& pixels
@@ -1469,13 +1569,16 @@ namespace
             const PaletteColor color = resolveColorFromPhase(phase, brightness);
 
             // Sombreado pseudo-3D: combina el vector normal (ver
-            // computeLightingNormal) con la luz fija para simular
-            // una superficie con relieve en vez de un degradado
-            // plano — el mismo recuento de escape ya no se ve
-            // idéntico entre dos píxeles vecinos si la estructura
-            // real entre ellos cambia.
-            const double diffuse =
-                data.normalReal * LIGHT_RE + data.normalImag * LIGHT_IM;
+            // computeLightingNormal y blurNormal más arriba) con la
+            // luz fija para simular una superficie con relieve en
+            // vez de un degradado plano — el mismo recuento de
+            // escape ya no se ve idéntico entre dos píxeles vecinos
+            // si la estructura real entre ellos cambia.
+            const int px = static_cast<int>(i % static_cast<size_t>(width));
+            const int py = static_cast<int>(i / static_cast<size_t>(width));
+            const LightingNormal normal = blurNormal(pixelBuffer, width, height, px, py);
+
+            const double diffuse = normal.re * LIGHT_RE + normal.im * LIGHT_IM;
 
             const double lighting = std::clamp(
                 (diffuse + LIGHT_AMBIENT) / (1.0 + LIGHT_AMBIENT), 0.0, 1.0
@@ -1588,7 +1691,7 @@ MandelbrotResult generateMandelbrot(
 
     updateColorRange(config.scale, rawMinInteresting, rawMaxInteresting, minInteresting, maxInteresting);
 
-    colorizeBuffer(pixelBuffer, minInteresting, maxInteresting, pixels);
+    colorizeBuffer(pixelBuffer, config.width, config.height, minInteresting, maxInteresting, pixels);
 
     const double totalPixels =
         static_cast<double>(config.width) * config.height;

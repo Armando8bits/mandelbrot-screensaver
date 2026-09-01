@@ -64,6 +64,22 @@ namespace
     // nitidez, nunca como pérdida de detalle/color.
     // --------------------------------------------------------
 
+    // Se probó subir esto a 0.4s (más margen bajo el ~1s que el
+    // zoom digital puede disimular, ver MAX_DIGITAL_ZOOM_FACTOR)
+    // para que renderScale no se recortara tan agresivamente en
+    // estructura difícil. Resultado medido en vivo: PEOR, no mejor
+    // — con más margen, renderScale se queda más alto durante más
+    // tiempo, así que cuando la cámara entra a una franja bastante
+    // más densa que la anterior, el salto de costo golpea a una
+    // resolución todavía alta y el fotograma se dispara mucho más
+    // allá del presupuesto antes de que la corrección (reactiva,
+    // solo actúa DESPUÉS de medir un fotograma) alcance a bajarla
+    // — se registraron fotogramas de hasta ~4s (vs. cero fotogramas
+    // >1s con el valor original de 1/30s en la prueba equivalente).
+    // El presupuesto ajustado no es solo "cuánto tarda en promedio",
+    // es el margen de seguridad contra un salto brusco de densidad
+    // de estructura; 1/30s da ~30x de margen bajo el techo de ~1s,
+    // suficiente para absorber esos saltos. Revertido.
     constexpr double TARGET_FRAME_SECONDS = 1.0 / 30.0;
 
     // El cálculo del fractal corre en un hilo de fondo (ver

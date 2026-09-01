@@ -708,6 +708,94 @@ namespace
         return safeSkip >= SA_MIN_USEFUL_SKIP ? safeSkip : 0;
     }
 
+    // --------------------------------------------------------
+    // Salto de SA por tile en vez de por fotograma completo
+    //
+    // computeSeriesApproxSkip de arriba se llamaba UNA vez por
+    // fotograma, con la esquina más lejana del centro como peor
+    // caso — así que TODOS los píxeles saltaban lo mismo, acotados
+    // por el píxel más exigente (el de esa esquina). La inmensa
+    // mayoría de los píxeles de un fotograma están mucho más cerca
+    // del centro que esa esquina, y su propia serie de Taylor sigue
+    // siendo válida bastante más allá de ese salto compartido — sin
+    // aprovecharlo.
+    //
+    // En vez de un solo salto, se divide el fotograma en tiles
+    // (bloques SA_TILE_SIZE×SA_TILE_SIZE píxeles) y se calcula un
+    // salto por tile, usando la esquina más lejana DEL TILE (no de
+    // todo el fotograma) como peor caso — válida para cualquier
+    // píxel dentro de ese tile, igual razonamiento que antes pero a
+    // una escala más fina. El costo extra es un puñado de barridos
+    // de la órbita de referencia por tile (un puñado de miles de
+    // operaciones cada uno) calculados una sola vez por fotograma,
+    // no por píxel — insignificante frente al bucle por píxel que
+    // se busca acortar.
+    // --------------------------------------------------------
+
+    constexpr int SA_TILE_SIZE = 32;
+
+    struct SkipGrid
+    {
+        int tileCountX = 0;
+        int tileCountY = 0;
+        std::vector<int> skips;
+
+        int at(int tileX, int tileY) const
+        {
+            return skips[static_cast<size_t>(tileY) * tileCountX + tileX];
+        }
+    };
+
+    SkipGrid buildSkipGrid(
+        const ReferenceOrbit& orbit,
+        int width,
+        int height,
+        double scale,
+        int maxIterations
+    )
+    {
+        const double aspectRatio = static_cast<double>(width) / static_cast<double>(height);
+
+        const double xMin = -scale * aspectRatio;
+        const double xRange = scale * aspectRatio * 2.0;
+        const double yMin = -scale;
+        const double yRange = scale * 2.0;
+
+        const int tileCountX = (width + SA_TILE_SIZE - 1) / SA_TILE_SIZE;
+        const int tileCountY = (height + SA_TILE_SIZE - 1) / SA_TILE_SIZE;
+
+        SkipGrid grid;
+        grid.tileCountX = tileCountX;
+        grid.tileCountY = tileCountY;
+        grid.skips.resize(static_cast<size_t>(tileCountX) * tileCountY);
+
+        for (int ty = 0; ty < tileCountY; ++ty)
+        {
+            const int pyStart = ty * SA_TILE_SIZE;
+            const int pyEnd = std::min(pyStart + SA_TILE_SIZE, height);
+
+            const double dcYStart = yMin + yRange * (static_cast<double>(pyStart) / height);
+            const double dcYEnd = yMin + yRange * (static_cast<double>(pyEnd) / height);
+            const double cornerDcImag = std::max(std::abs(dcYStart), std::abs(dcYEnd));
+
+            for (int tx = 0; tx < tileCountX; ++tx)
+            {
+                const int pxStart = tx * SA_TILE_SIZE;
+                const int pxEnd = std::min(pxStart + SA_TILE_SIZE, width);
+
+                const double dcXStart = xMin + xRange * (static_cast<double>(pxStart) / width);
+                const double dcXEnd = xMin + xRange * (static_cast<double>(pxEnd) / width);
+                const double cornerDcReal = std::max(std::abs(dcXStart), std::abs(dcXEnd));
+
+                grid.skips[static_cast<size_t>(ty) * tileCountX + tx] = computeSeriesApproxSkip(
+                    orbit, cornerDcReal, cornerDcImag, maxIterations
+                );
+            }
+        }
+
+        return grid;
+    }
+
     // Umbral de la heurística de glitch: si el punto "real" (Z_n +
     // dz_n) sale más de ~1000x más chico que la propia perturbación
     // dz_n, es que hubo cancelación entre ambos — señal de que la
@@ -1282,7 +1370,7 @@ namespace
         const BigFloat& centerX,
         const BigFloat& centerY,
         const ReferenceOrbit& orbit,
-        int skipIterations,
+        const SkipGrid& skipGrid,
         int rowStart,
         int rowEnd,
         std::vector<PixelData>& pixelBuffer,
@@ -1337,7 +1425,7 @@ namespace
             (rowEnd - rowStart) * static_cast<int64_t>(width) * MAX_FALLBACK_FRACTION
         );
 
-        const auto resolvePixel = [&](double dcReal, double dcImag) -> EscapeResult
+        const auto resolvePixel = [&](double dcReal, double dcImag, int skipIterations) -> EscapeResult
         {
             const bool allowFallback = fallbackBudget > 0;
 
@@ -1374,12 +1462,17 @@ namespace
             const double dcImag =
                 yMin + yRange * (static_cast<double>(py) / height);
 
+            const int tileY = py / SA_TILE_SIZE;
+
             for (int px = 0; px < width; ++px)
             {
                 const double dcReal =
                     xMin + xRange * (static_cast<double>(px) / width);
 
-                const EscapeResult centerEscape = resolvePixel(dcReal, dcImag);
+                const int tileX = px / SA_TILE_SIZE;
+                const int skipIterations = skipGrid.at(tileX, tileY);
+
+                const EscapeResult centerEscape = resolvePixel(dcReal, dcImag, skipIterations);
                 const bool centerInterior = isInterior(centerEscape, config.maxIterations);
 
                 const bool isNearBoundary =
@@ -1410,7 +1503,8 @@ namespace
                         {
                             const EscapeResult sample = resolvePixel(
                                 dcReal + dxStep * offset[0],
-                                dcImag + dyStep * offset[1]
+                                dcImag + dyStep * offset[1],
+                                skipIterations
                             );
 
                             smoothSum += isInterior(sample, config.maxIterations)
@@ -1442,7 +1536,7 @@ namespace
         const BigFloat& centerX,
         const BigFloat& centerY,
         const ReferenceOrbit& orbit,
-        int skipIterations,
+        const SkipGrid& skipGrid,
         unsigned int threadCount,
         std::vector<PixelData>& pixelBuffer,
         std::vector<PartialStats>& partials,
@@ -1452,7 +1546,7 @@ namespace
         if (threadCount <= 1)
         {
             generatePerturbationRows(
-                config, centerX, centerY, orbit, skipIterations, 0, config.height,
+                config, centerX, centerY, orbit, skipGrid, 0, config.height,
                 pixelBuffer, partials[0], cancelFlag
             );
             return;
@@ -1477,12 +1571,12 @@ namespace
             // excepción acá adentro sin capturar mataría todo el
             // proceso vía std::terminate.
             workers.emplace_back(
-                [&config, &centerX, &centerY, &orbit, skipIterations, rowStart, rowEnd, &pixelBuffer, &partials, i, cancelFlag]()
+                [&config, &centerX, &centerY, &orbit, &skipGrid, rowStart, rowEnd, &pixelBuffer, &partials, i, cancelFlag]()
                 {
                     try
                     {
                         generatePerturbationRows(
-                            config, centerX, centerY, orbit, skipIterations, rowStart, rowEnd,
+                            config, centerX, centerY, orbit, skipGrid, rowStart, rowEnd,
                             pixelBuffer, partials[i], cancelFlag
                         );
                     }
@@ -1756,19 +1850,18 @@ MandelbrotResult generateMandelbrot(
             config.centerX, config.centerY, centerX, centerY, config.maxIterations
         );
 
-        // Peor caso de dc para todo el fotograma: la esquina más
-        // lejana del centro (ver "Series approximation"). Si la
-        // serie es válida ahí, es válida en cualquier píxel más
-        // cercano al centro.
-        const double aspectRatio =
-            static_cast<double>(config.width) / static_cast<double>(config.height);
-
-        const int skipIterations = computeSeriesApproxSkip(
-            orbit, config.scale * aspectRatio, config.scale, config.maxIterations
+        // Un salto por tile en vez de uno solo para todo el
+        // fotograma (ver "Salto de SA por tile" junto a
+        // buildSkipGrid): la mayoría de los píxeles están más cerca
+        // del centro que la esquina más lejana, y su propia serie
+        // de Taylor sigue siendo válida bastante más allá del salto
+        // compartido que se usaba antes.
+        const SkipGrid skipGrid = buildSkipGrid(
+            orbit, config.width, config.height, config.scale, config.maxIterations
         );
 
         runPerturbationGeneration(
-            config, centerX, centerY, orbit, skipIterations,
+            config, centerX, centerY, orbit, skipGrid,
             threadCount, pixelBuffer, partials, cancelFlag
         );
     }

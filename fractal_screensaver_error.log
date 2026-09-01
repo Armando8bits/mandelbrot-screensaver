@@ -1,1 +1,9 @@
-[2026-08-31 21:34:40] --- Arrancando FractalScreensaver ---
+[2026-08-31 22:57:25] --- Arrancando FractalScreensaver ---
+[2026-08-31 23:04:57] --- Arrancando FractalScreensaver ---
+[2026-08-31 23:06:52] onCursorPos: posición base (re)establecida (794.000000, 347.000000).
+[2026-08-31 23:06:52] Salida solicitada: movimiento de mouse de 153.525242px (de (794.000000, 347.000000) a (943.000000, 310.000000)).
+[2026-08-31 23:06:52] Bucle principal terminado. glfwWindowShouldClose=false, exitRequested=true
+[2026-08-31 23:16:50] --- Arrancando FractalScreensaver ---
+[2026-08-31 23:16:52] onCursorPos: posición base (re)establecida (683.000000, 385.000000).
+[2026-08-31 23:17:39] Salida solicitada: movimiento de mouse de 12.529964px (de (683.000000, 386.000000) a (694.000000, 380.000000)).
+[2026-08-31 23:17:39] Bucle principal terminado. glfwWindowShouldClose=false, exitRequested=true

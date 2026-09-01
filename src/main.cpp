@@ -224,6 +224,30 @@ namespace
     // borrosa sin límite.
     constexpr double MAX_DIGITAL_ZOOM_FACTOR = 4.0;
 
+    // El zoom digital de arriba disimula el atraso, pero cuanto más
+    // cerca está zoomFactor de MAX_DIGITAL_ZOOM_FACTOR, más se nota
+    // el estirado de la última textura real (más borrosa, sin
+    // detalle nuevo). En vez de esperar a que llegue a ese límite,
+    // el avance del zoom REAL se frena a sí mismo a medida que
+    // zoomFactor sube — dándole al hilo de fondo más tiempo real
+    // para ponerse al día antes de que el estiramiento se note.
+    // Frena solo en el momento en que hace falta (zoomFactor
+    // elevado): en tramos livianos, donde zoomFactor se mantiene en
+    // 1, el zoom corre a velocidad normal sin ningún cambio. Nunca
+    // llega a 0 (ver el uso más abajo): un piso evita que el
+    // avance se vea como un freno total, aunque el hilo de fondo
+    // esté muy atrasado.
+    //
+    // Probado en vivo con una respuesta lineal y piso 0.2: el frenado
+    // se sentía insuficiente en los tramos moderadamente atrasados
+    // (zoomFactor ~1.5-2.5, no hace falta llegar cerca del tope para
+    // que se note el estirado). Ajustado a una respuesta cuadrática
+    // (ver el uso más abajo) para que el frenado reaccione con más
+    // fuerza apenas zoomFactor empieza a subir, no solo cerca del
+    // tope, y el piso bajó a 0.1 para permitir un frenado más
+    // profundo en el peor caso.
+    constexpr double MIN_ZOOM_THROTTLE = 0.1;
+
     struct Waypoint
     {
         // En double-double: por debajo de ~1e-13 de escala, un
@@ -825,6 +849,11 @@ int main(int argc, char** argv)
     double zoomBoost = 1.0;
     double targetElapsedSeconds = 0.0;
 
+    // zoomFactor del fotograma anterior (ver MIN_ZOOM_THROTTLE):
+    // arranca en 1.0 porque el primer fotograma no tiene atraso
+    // todavía.
+    double lastZoomFactor = 1.0;
+
     bool transitionActive = false;
     double transitionElapsed = 0.0;
 
@@ -918,7 +947,24 @@ int main(int argc, char** argv)
         // dos puntos sin estructura visible cerca.
         // --------------------------------------------
 
-        scale *= std::pow(ZOOM_SPEED_PER_SECOND, dt * zoomBoost);
+        // Frena el avance real cuanto más cerca está el fotograma
+        // anterior de necesitar el estiramiento máximo del zoom
+        // digital (ver MIN_ZOOM_THROTTLE) — en zonas livianas
+        // (lastZoomFactor≈1) da 1.0, sin efecto. Elevado al cuadrado
+        // para que el frenado reaccione fuerte apenas zoomFactor
+        // empieza a subir (no recién cerca del tope): por ejemplo,
+        // a zoomFactor=2 esto da throttle≈0.44 en vez de 0.67 con
+        // una respuesta lineal.
+        const double zoomSlackRatio = std::clamp(
+            (MAX_DIGITAL_ZOOM_FACTOR - lastZoomFactor) / (MAX_DIGITAL_ZOOM_FACTOR - 1.0),
+            0.0, 1.0
+        );
+
+        const double zoomThrottle = std::max(
+            MIN_ZOOM_THROTTLE, zoomSlackRatio * zoomSlackRatio
+        );
+
+        scale *= std::pow(ZOOM_SPEED_PER_SECOND, dt * zoomBoost * zoomThrottle);
 
         const double targetMinScale =
             TARGETS[visitOrder[visitPosition]]
@@ -1178,6 +1224,10 @@ int main(int argc, char** argv)
         const double zoomFactor = std::clamp(
             lastFrameScale / displayedScale, 1.0, MAX_DIGITAL_ZOOM_FACTOR
         );
+
+        // Para que zoomThrottle (ver MIN_ZOOM_THROTTLE) lo use en la
+        // próxima vuelta del bucle, antes de actualizar scale.
+        lastZoomFactor = zoomFactor;
 
         // HUD de diagnóstico (ver Renderer::drawOverlay): la
         // magnificación real (START_SCALE/scale, no acotada por

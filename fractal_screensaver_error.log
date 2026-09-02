@@ -1,9 +1,32 @@
-[2026-08-31 22:57:25] --- Arrancando FractalScreensaver ---
-[2026-08-31 23:04:57] --- Arrancando FractalScreensaver ---
-[2026-08-31 23:06:52] onCursorPos: posición base (re)establecida (794.000000, 347.000000).
-[2026-08-31 23:06:52] Salida solicitada: movimiento de mouse de 153.525242px (de (794.000000, 347.000000) a (943.000000, 310.000000)).
-[2026-08-31 23:06:52] Bucle principal terminado. glfwWindowShouldClose=false, exitRequested=true
-[2026-08-31 23:16:50] --- Arrancando FractalScreensaver ---
-[2026-08-31 23:16:52] onCursorPos: posición base (re)establecida (683.000000, 385.000000).
-[2026-08-31 23:17:39] Salida solicitada: movimiento de mouse de 12.529964px (de (683.000000, 386.000000) a (694.000000, 380.000000)).
-[2026-08-31 23:17:39] Bucle principal terminado. glfwWindowShouldClose=false, exitRequested=true
+[2026-09-01 20:17:09] --- Arrancando FractalScreensaver ---
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1290.000000, 590.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1365.000000, 621.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1365.000000, 648.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1365.000000, 653.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1365.000000, 652.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1365.000000, 650.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1365.000000, 648.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1364.000000, 648.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1356.000000, 648.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1343.000000, 648.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1331.000000, 648.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1320.000000, 648.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1303.000000, 648.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1279.000000, 649.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1227.000000, 658.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1184.000000, 668.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1162.000000, 675.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1154.000000, 680.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1152.000000, 681.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1150.000000, 682.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1149.000000, 683.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1147.000000, 684.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1147.000000, 685.000000) [margen de arranque].
+[2026-09-01 20:17:09] onCursorPos: posición base (re)establecida (1146.000000, 685.000000) [margen de arranque].
+[2026-09-01 20:17:10] onCursorPos: posición base (re)establecida (1146.000000, 686.000000) [margen de arranque].
+[2026-09-01 20:17:10] onCursorPos: posición base (re)establecida (1146.000000, 688.000000) [margen de arranque].
+[2026-09-01 20:17:10] onCursorPos: posición base (re)establecida (1146.000000, 689.000000) [margen de arranque].
+[2026-09-01 20:20:48] --- Arrancando FractalScreensaver ---
+[2026-09-01 20:21:45] onCursorPos: posición base (re)establecida (684.000000, 388.000000).
+[2026-09-01 20:21:45] Salida solicitada: movimiento de mouse de 31.780497px (de (684.000000, 388.000000) a (691.000000, 419.000000)).
+[2026-09-01 20:21:45] Bucle principal terminado. glfwWindowShouldClose=false, exitRequested=true

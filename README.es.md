@@ -1,0 +1,69 @@
+*[Read this in English](README.md)*
+
+# Fractal Screensaver
+
+Protector de pantalla de zoom infinito sobre el conjunto de Mandelbrot, en C++ con OpenGL/GLFW.
+
+## Compilar y ejecutar
+
+Después de cualquier cambio en `src/`, para volver a compilar hace falta el compilador de MSVC cargado en el entorno (si no, `cl.exe` no encuentra ni los headers estándar). La forma más simple es abrir **"x64 Native Tools Command Prompt for VS 18"** desde el menú de Windows y correr, parado en `c/`:
+
+```
+cmake --build build
+```
+
+Desde una terminal normal (sin ese entorno cargado), cargar `vcvars64.bat` primero en el mismo comando:
+
+```
+"C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" && cmake --build build
+```
+
+(La ruta de `vcvars64.bat` depende de la edición de Visual Studio instalada — puede ser `Community`, `Professional` o `Enterprise` en vez de `Enterprise`, y el número de versión puede no ser `18`.)
+
+Si `build/` no existe todavía (primera vez, o se borró), configurar antes con `cmake -B build` — eso descarga GLFW/GLEW vía `FetchContent`, así que necesita conexión a internet la primera vez.
+
+Para ejecutarlo:
+
+```
+build\FractalScreensaver.exe
+```
+
+## Contribuciones
+
+Este es un proyecto personal hecho como hobby, pero el repositorio es público y toda ayuda es bienvenida — no hace falta ser experto en fractales ni en C++ para aportar algo útil. Algunas formas concretas de ayudar:
+
+- **Reportar bugs**: algo que se cuelga, se ve mal, o se comporta distinto a lo esperado. Un issue con los pasos para reproducirlo (y, si es posible, el sistema operativo/GPU) ya es de mucha ayuda.
+- **Proponer coordenadas nuevas**: puntos de interés adicionales para `TARGETS` en `src/main.cpp`, siempre que vengan de una fuente pública verificable (ver la sección de abajo) — no coordenadas escritas de memoria o adivinadas.
+- **Mejoras de rendimiento o precisión**: el código y sus comentarios documentan bastante del razonamiento detrás de cada decisión; si algo no está claro o creés que hay una forma mejor de resolverlo, abrí un issue para discutirlo antes de un PR grande.
+- **Cualquier otra sugerencia**: si algo te resulta confuso, lento, o simplemente se te ocurre una idea mejor, un issue alcanza — no hace falta que vengas con la solución ya resuelta.
+
+Un pull request o un issue en GitHub es el mejor lugar para cualquiera de estas.
+
+## Coordenadas del fractal
+
+Los puntos de interés en `src/main.cpp` (arreglo `TARGETS`) no fueron escritos de memoria: se tomaron de fuentes públicas verificables, para evitar que una coordenada imprecisa desvíe la cámara hacia una zona sin estructura al hacer zoom profundo. Cada objetivo es en realidad una **cadena de waypoints** (`chain`): a medida que el zoom se acerca al límite de precisión verificado de una coordenada, se pasa a la siguiente, ya confirmada por la misma fuente para ese mismo lugar (no calculada ni adivinada). El umbral (`threshold`) del último eslabón de cada objetivo es, además, el límite de zoom seguro: al caer por debajo, se pasa al siguiente punto de `TARGETS`.
+
+**Regla:** `minScale`/`threshold` nunca va más profundo que la magnificación que la fuente documenta explícitamente. Si la fuente no da ninguna magnificación, el punto se trata como "panorámico" (`minScale = 0.1`): da variedad de forma general, pero no se le exige zoom profundo porque no hay nada que respalde que la coordenada siga siendo precisa más allá de eso.
+
+> Nota: una primera versión de esta lista incluyó varios puntos "nucleus of..." de la página de Misiurewicz points, confundidos con puntos de Misiurewicz genuinos. Un *nucleus* es el centro exacto del **interior** de un mini-Mandelbrot (el punto menos interesante posible de zoomear), no un punto del borde — por eso esos zooms caían en zonas completamente vacías. Se quitaron de la lista.
+
+- **Seahorse Valley** (`-0.743643887037151, 0.131825904205330`) — la coordenada más citada del conjunto de Mandelbrot, coincide con la secuencia de zoom del artículo de Wikipedia y con innumerables videos de zoom independientes. Un solo eslabón, válido hasta `1e-13`.
+  Fuente: [Mandelbrot set — Wikipedia](https://en.wikipedia.org/wiki/Mandelbrot_set)
+
+- **Secuencia hacia un conjunto de Julia incrustado ("EJS")**, dentro de Seahorse Valley — cadena de 12 eslabones, cada uno la coordenada que la fuente documenta como válida a partir de su propia magnificación (de `1e-4` hasta `1.172e-17`). Los últimos 4 eslabones (desde `6.0e-15`) ya superan lo que un `double` normal puede representar (17 dígitos): están escritos en double-double (`src/fractal/doubledouble.hpp`), con el par hi/lo calculado con aritmética decimal exacta (Python, no a mano).
+  Fuente: [Seahorse Valley, Mu-Ency at MROB](http://www.mrob.com/pub/muency/seahorsevalley.html) (Robert Munafo)
+
+- **Elephant Valley** (`0.29833, 0.00111`) — la cúspide R2.C(0), documentada hasta magnificación `0.1` exactamente. Panorámico.
+  Fuente: [Elephant Valley, Mu-Ency at MROB](http://www.mrob.com/pub/muency/elephantvalley.html) (Robert Munafo)
+
+- **Lightning** (`-1.25066, 0.02012`) — dendritas del borde occidental. Sin magnificación documentada. Panorámico.
+  Fuente: [Mandelbrot Set Explorer — miniwebtool.com](https://miniwebtool.com/mandelbrot-set-explorer/)
+
+> Nota 2: también se probó la "punta de la antena occidental" (`-1.790327491999346, 0.0`), un punto de Misiurewicz R2F(1/2B1)S con magnificación documentada (`8.4e-13`) — la coordenada en sí era correcta. Se quitó porque, por el teorema de Tan Lei, la estructura local de un punto de Misiurewicz se parece al conjunto de Julia de ese mismo punto, y los conjuntos de Julia cerca de puntas de antena sobre el eje real suelen ser dendritas delgadas (casi unidimensionales), no espirales 2D — a zoom profundo y sostenido eso se ve como una línea sin nada alrededor, no como estructura explorable.
+
+- **Triple Spiral Valley** (`0.088, 0.654`), **Quad Spiral Valley** (`0.274, 0.482`), **Double Scepter Valley** (`0.100, 0.838`) y **Scepter Valley** (`-1.36, 0.005`) — "cusp" en esta notación es una región externa cerca de un punto de tangencia, no una coordenada exacta del borde; sin magnificación documentada. Panorámicos.
+  Fuente: [Valley, Mu-Ency at MROB](http://www.mrob.com/pub/muency/valley.html) (Robert Munafo)
+
+## Licencia
+
+MIT — ver [LICENSE](LICENSE).

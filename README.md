@@ -1,67 +1,69 @@
+*[Leer esto en español](README.es.md)*
+
 # Fractal Screensaver
 
-Protector de pantalla de zoom infinito sobre el conjunto de Mandelbrot, en C++ con OpenGL/GLFW.
+An infinite-zoom screensaver on the Mandelbrot set, written in C++ with OpenGL/GLFW.
 
-## Compilar y ejecutar
+## Building and running
 
-Después de cualquier cambio en `src/`, para volver a compilar hace falta el compilador de MSVC cargado en el entorno (si no, `cl.exe` no encuentra ni los headers estándar). La forma más simple es abrir **"x64 Native Tools Command Prompt for VS 18"** desde el menú de Windows y correr, parado en `c/`:
+After any change under `src/`, rebuilding requires the MSVC compiler loaded into the environment (otherwise `cl.exe` can't even find the standard headers). The simplest way is to open **"x64 Native Tools Command Prompt for VS 18"** from the Windows Start menu and, from `c/`, run:
 
 ```
 cmake --build build
 ```
 
-Desde una terminal normal (sin ese entorno cargado), cargar `vcvars64.bat` primero en el mismo comando:
+From a regular terminal (without that environment loaded), load `vcvars64.bat` first in the same command:
 
 ```
 "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" && cmake --build build
 ```
 
-(La ruta de `vcvars64.bat` depende de la edición de Visual Studio instalada — puede ser `Community`, `Professional` o `Enterprise` en vez de `Enterprise`, y el número de versión puede no ser `18`.)
+(The path to `vcvars64.bat` depends on which Visual Studio edition is installed — it may be `Community`, `Professional`, or `Enterprise` instead of `Enterprise`, and the version number may not be `18`.)
 
-Si `build/` no existe todavía (primera vez, o se borró), configurar antes con `cmake -B build` — eso descarga GLFW/GLEW vía `FetchContent`, así que necesita conexión a internet la primera vez.
+If `build/` doesn't exist yet (first time, or it was deleted), configure it first with `cmake -B build` — that downloads GLFW/GLEW via `FetchContent`, so it needs an internet connection the first time.
 
-Para ejecutarlo:
+To run it:
 
 ```
 build\FractalScreensaver.exe
 ```
 
-## Contribuciones
+## Contributing
 
-Este es un proyecto personal hecho como hobby, pero el repositorio es público y toda ayuda es bienvenida — no hace falta ser experto en fractales ni en C++ para aportar algo útil. Algunas formas concretas de ayudar:
+This is a personal hobby project, but the repository is public and any help is welcome — you don't need to be a fractal or C++ expert to contribute something useful. Some concrete ways to help:
 
-- **Reportar bugs**: algo que se cuelga, se ve mal, o se comporta distinto a lo esperado. Un issue con los pasos para reproducirlo (y, si es posible, el sistema operativo/GPU) ya es de mucha ayuda.
-- **Proponer coordenadas nuevas**: puntos de interés adicionales para `TARGETS` en `src/main.cpp`, siempre que vengan de una fuente pública verificable (ver la sección de abajo) — no coordenadas escritas de memoria o adivinadas.
-- **Mejoras de rendimiento o precisión**: el código y sus comentarios documentan bastante del razonamiento detrás de cada decisión; si algo no está claro o creés que hay una forma mejor de resolverlo, abrí un issue para discutirlo antes de un PR grande.
-- **Cualquier otra sugerencia**: si algo te resulta confuso, lento, o simplemente se te ocurre una idea mejor, un issue alcanza — no hace falta que vengas con la solución ya resuelta.
+- **Report bugs**: something that crashes, looks wrong, or behaves differently than expected. An issue with steps to reproduce it (and, if possible, your OS/GPU) is already very helpful.
+- **Propose new coordinates**: additional points of interest for `TARGETS` in `src/main.cpp`, as long as they come from a verifiable public source (see the section below) — not coordinates written from memory or guessed.
+- **Performance or precision improvements**: the code and its comments document a fair amount of the reasoning behind each decision; if something isn't clear or you think there's a better way to solve it, open an issue to discuss it before a large PR.
+- **Any other suggestion**: if something feels confusing, slow, or you just have a better idea, an issue is enough — you don't need to show up with the solution already worked out.
 
-Un pull request o un issue en GitHub es el mejor lugar para cualquiera de estas.
+A pull request or an issue on GitHub is the best place for any of these.
 
-## Coordenadas del fractal
+## Fractal coordinates
 
-Los puntos de interés en `src/main.cpp` (arreglo `TARGETS`) no fueron escritos de memoria: se tomaron de fuentes públicas verificables, para evitar que una coordenada imprecisa desvíe la cámara hacia una zona sin estructura al hacer zoom profundo. Cada objetivo es en realidad una **cadena de waypoints** (`chain`): a medida que el zoom se acerca al límite de precisión verificado de una coordenada, se pasa a la siguiente, ya confirmada por la misma fuente para ese mismo lugar (no calculada ni adivinada). El umbral (`threshold`) del último eslabón de cada objetivo es, además, el límite de zoom seguro: al caer por debajo, se pasa al siguiente punto de `TARGETS`.
+The points of interest in `src/main.cpp` (the `TARGETS` array) weren't written from memory: they were taken from verifiable public sources, to avoid an imprecise coordinate steering the camera into a featureless area during deep zoom. Each target is actually a **chain of waypoints** (`chain`): as the zoom approaches a coordinate's verified precision limit, it moves on to the next one, already confirmed by the same source for that same location (not calculated or guessed). The threshold (`threshold`) of each target's last link also acts as that target's safe zoom limit: once the zoom falls below it, it moves on to the next point in `TARGETS`.
 
-**Regla:** `minScale`/`threshold` nunca va más profundo que la magnificación que la fuente documenta explícitamente. Si la fuente no da ninguna magnificación, el punto se trata como "panorámico" (`minScale = 0.1`): da variedad de forma general, pero no se le exige zoom profundo porque no hay nada que respalde que la coordenada siga siendo precisa más allá de eso.
+**Rule:** `minScale`/`threshold` never goes deeper than the magnification the source explicitly documents. If the source gives no magnification at all, the point is treated as "panoramic" (`minScale = 0.1`): it adds general shape variety, but isn't pushed into deep zoom, because there's nothing backing up that the coordinate stays accurate beyond that.
 
-> Nota: una primera versión de esta lista incluyó varios puntos "nucleus of..." de la página de Misiurewicz points, confundidos con puntos de Misiurewicz genuinos. Un *nucleus* es el centro exacto del **interior** de un mini-Mandelbrot (el punto menos interesante posible de zoomear), no un punto del borde — por eso esos zooms caían en zonas completamente vacías. Se quitaron de la lista.
+> Note: an earlier version of this list included several "nucleus of..." points from the Misiurewicz points page, mistaken for genuine Misiurewicz points. A *nucleus* is the exact center of a mini-Mandelbrot's **interior** (the least interesting point possible to zoom into), not a boundary point — which is why those zooms landed in completely empty areas. They were removed from the list.
 
-- **Seahorse Valley** (`-0.743643887037151, 0.131825904205330`) — la coordenada más citada del conjunto de Mandelbrot, coincide con la secuencia de zoom del artículo de Wikipedia y con innumerables videos de zoom independientes. Un solo eslabón, válido hasta `1e-13`.
-  Fuente: [Mandelbrot set — Wikipedia](https://en.wikipedia.org/wiki/Mandelbrot_set)
+- **Seahorse Valley** (`-0.743643887037151, 0.131825904205330`) — the most-cited coordinate of the Mandelbrot set, matching the zoom sequence in the Wikipedia article and countless independent zoom videos. A single link, valid down to `1e-13`.
+  Source: [Mandelbrot set — Wikipedia](https://en.wikipedia.org/wiki/Mandelbrot_set)
 
-- **Secuencia hacia un conjunto de Julia incrustado ("EJS")**, dentro de Seahorse Valley — cadena de 12 eslabones, cada uno la coordenada que la fuente documenta como válida a partir de su propia magnificación (de `1e-4` hasta `1.172e-17`). Los últimos 4 eslabones (desde `6.0e-15`) ya superan lo que un `double` normal puede representar (17 dígitos): están escritos en double-double (`src/fractal/doubledouble.hpp`), con el par hi/lo calculado con aritmética decimal exacta (Python, no a mano).
-  Fuente: [Seahorse Valley, Mu-Ency at MROB](http://www.mrob.com/pub/muency/seahorsevalley.html) (Robert Munafo)
+- **Sequence toward an embedded Julia set ("EJS")**, inside Seahorse Valley — a chain of 12 links, each the coordinate the source documents as valid starting from its own magnification (from `1e-4` down to `1.172e-17`). The last 4 links (from `6.0e-15` onward) already exceed what a normal `double` can represent (17 digits): they're written in double-double (`src/fractal/doubledouble.hpp`), with the hi/lo pair computed using exact decimal arithmetic (Python, not by hand).
+  Source: [Seahorse Valley, Mu-Ency at MROB](http://www.mrob.com/pub/muency/seahorsevalley.html) (Robert Munafo)
 
-- **Elephant Valley** (`0.29833, 0.00111`) — la cúspide R2.C(0), documentada hasta magnificación `0.1` exactamente. Panorámico.
-  Fuente: [Elephant Valley, Mu-Ency at MROB](http://www.mrob.com/pub/muency/elephantvalley.html) (Robert Munafo)
+- **Elephant Valley** (`0.29833, 0.00111`) — the R2.C(0) cusp, documented down to exactly `0.1` magnification. Panoramic.
+  Source: [Elephant Valley, Mu-Ency at MROB](http://www.mrob.com/pub/muency/elephantvalley.html) (Robert Munafo)
 
-- **Lightning** (`-1.25066, 0.02012`) — dendritas del borde occidental. Sin magnificación documentada. Panorámico.
-  Fuente: [Mandelbrot Set Explorer — miniwebtool.com](https://miniwebtool.com/mandelbrot-set-explorer/)
+- **Lightning** (`-1.25066, 0.02012`) — dendrites on the western edge. No documented magnification. Panoramic.
+  Source: [Mandelbrot Set Explorer — miniwebtool.com](https://miniwebtool.com/mandelbrot-set-explorer/)
 
-> Nota 2: también se probó la "punta de la antena occidental" (`-1.790327491999346, 0.0`), un punto de Misiurewicz R2F(1/2B1)S con magnificación documentada (`8.4e-13`) — la coordenada en sí era correcta. Se quitó porque, por el teorema de Tan Lei, la estructura local de un punto de Misiurewicz se parece al conjunto de Julia de ese mismo punto, y los conjuntos de Julia cerca de puntas de antena sobre el eje real suelen ser dendritas delgadas (casi unidimensionales), no espirales 2D — a zoom profundo y sostenido eso se ve como una línea sin nada alrededor, no como estructura explorable.
+> Note 2: the "western antenna tip" (`-1.790327491999346, 0.0`) was also tried, a Misiurewicz point R2F(1/2B1)S with documented magnification (`8.4e-13`) — the coordinate itself was correct. It was removed because, by the Tan Lei theorem, the local structure around a Misiurewicz point resembles the Julia set of that same point, and Julia sets near antenna tips on the real axis tend to be thin (nearly one-dimensional) dendrites, not 2D spirals — under deep, sustained zoom that looks like a bare line with nothing around it, not explorable structure.
 
-- **Triple Spiral Valley** (`0.088, 0.654`), **Quad Spiral Valley** (`0.274, 0.482`), **Double Scepter Valley** (`0.100, 0.838`) y **Scepter Valley** (`-1.36, 0.005`) — "cusp" en esta notación es una región externa cerca de un punto de tangencia, no una coordenada exacta del borde; sin magnificación documentada. Panorámicos.
-  Fuente: [Valley, Mu-Ency at MROB](http://www.mrob.com/pub/muency/valley.html) (Robert Munafo)
+- **Triple Spiral Valley** (`0.088, 0.654`), **Quad Spiral Valley** (`0.274, 0.482`), **Double Scepter Valley** (`0.100, 0.838`), and **Scepter Valley** (`-1.36, 0.005`) — "cusp" in this naming refers to an external region near a tangency point, not an exact boundary coordinate; no documented magnification. Panoramic.
+  Source: [Valley, Mu-Ency at MROB](http://www.mrob.com/pub/muency/valley.html) (Robert Munafo)
 
-## Licencia
+## License
 
-MIT — ver [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).

@@ -34,3 +34,26 @@
 [2026-09-02 19:32:40] onCursorPos: posición base (re)establecida (677.000000, 387.000000).
 [2026-09-02 19:32:40] Salida solicitada: movimiento de mouse de 6.403124px (de (677.000000, 387.000000) a (673.000000, 392.000000)).
 [2026-09-02 19:32:40] Bucle principal terminado. glfwWindowShouldClose=false, exitRequested=true
+[2026-09-02 19:42:59] --- Arrancando FractalScreensaver ---
+[2026-09-02 19:43:46] onCursorPos: posición base (re)establecida (687.000000, 377.000000).
+[2026-09-02 19:43:46] Salida solicitada: movimiento de mouse de 30.528675px (de (687.000000, 377.000000) a (703.000000, 351.000000)).
+[2026-09-02 19:43:46] Salida solicitada: movimiento de mouse de 12.041595px (de (703.000000, 351.000000) a (711.000000, 342.000000)).
+[2026-09-02 19:43:46] Bucle principal terminado. glfwWindowShouldClose=false, exitRequested=true
+[2026-09-02 20:01:05] --- Arrancando FractalScreensaver ---
+[2026-09-02 20:01:52] onCursorPos: posición base (re)establecida (686.000000, 381.000000).
+[2026-09-02 20:01:52] Salida solicitada: movimiento de mouse de 27.658633px (de (686.000000, 381.000000) a (713.000000, 375.000000)).
+[2026-09-02 20:01:52] Bucle principal terminado. glfwWindowShouldClose=false, exitRequested=true
+[2026-09-02 20:29:59] --- Arrancando FractalScreensaver ---
+[2026-09-02 20:30:34] [nucleo] buscando desde centro=(-7.436439e-01,1.318259e-01) scale=9.924347e-14
+[2026-09-02 20:30:34] [nucleo] RECHAZADO (muy lejos) periodo=998 scale=9.924347e-14 distancia=5.985842e-09 maxPermitida=4.962173e-12
+[2026-09-02 20:30:37] [nucleo] buscando desde centro=(8.800000e-02,6.540000e-01) scale=9.969397e-02
+[2026-09-02 20:30:37] [nucleo] ACEPTADO periodo=3 scale=9.969397e-02 distancia=8.240592e-01 maxPermitida=4.984699e+00 sizeEstimate=4.956084e-01 nuevoThreshold=4.956084e-04
+[2026-09-02 20:30:44] [nucleo] buscando desde centro=(-6.686193e-01,9.804978e-01) scale=4.951081e-04
+[2026-09-02 20:30:44] [nucleo] NO ENCONTRADO scale=4.951081e-04
+[2026-09-02 20:31:19] [nucleo] buscando desde centro=(-7.436439e-01,1.318259e-01) scale=9.950917e-14
+[2026-09-02 20:31:19] [nucleo] RECHAZADO (muy lejos) periodo=998 scale=9.950917e-14 distancia=5.985842e-09 maxPermitida=4.975459e-12
+[2026-09-02 20:32:05] [nucleo] buscando desde centro=(-7.445399e-01,1.217238e-01) scale=1.156424e-17
+[2026-09-02 20:32:05] [nucleo] RECHAZADO (muy lejos) periodo=2624 scale=1.156424e-17 distancia=3.506351e-10 maxPermitida=5.782121e-16
+[2026-09-02 20:32:07] onCursorPos: posición base (re)establecida (685.000000, 371.000000).
+[2026-09-02 20:32:08] Salida solicitada: movimiento de mouse de 24.020824px (de (685.000000, 371.000000) a (686.000000, 347.000000)).
+[2026-09-02 20:32:08] Bucle principal terminado. glfwWindowShouldClose=false, exitRequested=true

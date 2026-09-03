@@ -80,6 +80,22 @@ inline DoubleDouble operator*(const DoubleDouble& a, double b)
     return quickTwoSum(p.hi, p.lo);
 }
 
+// División double-double (Dekker): refina el cociente en 3 pasos de
+// residuo decreciente, cada uno corrigiendo el error del anterior.
+inline DoubleDouble operator/(const DoubleDouble& a, const DoubleDouble& b)
+{
+    const double q1 = a.hi / b.hi;
+    DoubleDouble r = a - b * q1;
+
+    const double q2 = r.hi / b.hi;
+    r = r - b * q2;
+
+    const double q3 = r.hi / b.hi;
+
+    DoubleDouble q = quickTwoSum(q1, q2);
+    return q + DoubleDouble(q3);
+}
+
 inline double toDouble(const DoubleDouble& a)
 {
     return a.hi + a.lo;

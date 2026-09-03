@@ -1833,6 +1833,192 @@ namespace
             pixels[base + 2] = static_cast<uint8_t>(color.b * lighting);
         }
     }
+
+    // --------------------------------------------------------
+    // Búsqueda automática del núcleo de una minicopia embebida
+    // ("zoom infinito": ver findNearbyNucleus más abajo). Un núcleo
+    // es el punto c donde la órbita CRÍTICA (arranca en z=0) es
+    // EXACTAMENTE periódica: F^p(0,c)=0 para algún período p — el
+    // centro exacto de una copia en miniatura del propio conjunto.
+    // Validado en el scratchpad (test_nucleus_newton.cpp,
+    // test_period_detect.cpp) contra núcleos conocidos (c=-1
+    // periodo 2, c≈-1.7549 periodo 3, etc.) antes de portar esta
+    // versión en DoubleDouble — alcanza para seguir más allá de
+    // donde un double simple pierde precisión (igual que el resto
+    // del renderizador en zoom profundo), sin necesitar BigFloat
+    // completo para esto en particular.
+    // --------------------------------------------------------
+
+    // Itera z_(n+1) = z_n²+c, z_0=0, junto con su derivada d/dc z_n
+    // (regla de la cadena: d/dc z_0=0, d/dc z_(n+1) = 2·z_n·(d/dc
+    // z_n) + 1 — ecuación (5) de mathr.co.uk/mandelbrot/perturbation.pdf,
+    // misma idea que "Sombreado pseudo-3D" pero derivando respecto
+    // de c en vez de z), "period" pasos.
+    void iterateCriticalOrbitDD(
+        const DoubleDouble& cReal,
+        const DoubleDouble& cImag,
+        int period,
+        DoubleDouble& zRealOut,
+        DoubleDouble& zImagOut,
+        DoubleDouble& dzdcRealOut,
+        DoubleDouble& dzdcImagOut
+    )
+    {
+        DoubleDouble zReal(0.0);
+        DoubleDouble zImag(0.0);
+        DoubleDouble dzdcReal(0.0);
+        DoubleDouble dzdcImag(0.0);
+
+        for (int i = 0; i < period; ++i)
+        {
+            const DoubleDouble newDzdcReal =
+                (zReal * dzdcReal - zImag * dzdcImag) * 2.0 + DoubleDouble(1.0);
+            const DoubleDouble newDzdcImag =
+                (zReal * dzdcImag + zImag * dzdcReal) * 2.0;
+
+            const DoubleDouble newZReal = zReal * zReal - zImag * zImag + cReal;
+            const DoubleDouble newZImag = (zReal * zImag) * 2.0 + cImag;
+
+            zReal = newZReal;
+            zImag = newZImag;
+            dzdcReal = newDzdcReal;
+            dzdcImag = newDzdcImag;
+        }
+
+        zRealOut = zReal;
+        zImagOut = zImag;
+        dzdcRealOut = dzdcReal;
+        dzdcImagOut = dzdcImag;
+    }
+
+    struct PeriodCandidateDD
+    {
+        int period; // -1 si nunca hubo un mínimo válido (órbita degenerada)
+        double closestApproach;
+    };
+
+    // Escanea la órbita crítica de c hasta maxIterations en busca
+    // del ÍNDICE de su acercamiento más fuerte al origen (excluyendo
+    // n=0): ese índice es el candidato de período de la minicopia
+    // más cercana (el núcleo exacto de un período-p tiene z_p=0
+    // exactamente; un punto vecino da z_p chico pero no cero). Corta
+    // si escapa: más allá de |z|>2 la órbita ya no vuelve, no hay
+    // minicopia que buscar ahí. La comparación de magnitud usa
+    // approx() (solo el término "hi") a propósito — encontrar CUÁL
+    // iteración es la más chica no necesita precisión double-double,
+    // solo la refinación posterior por Newton la necesita.
+    PeriodCandidateDD detectPeriodDD(
+        const DoubleDouble& cReal,
+        const DoubleDouble& cImag,
+        int maxIterations
+    )
+    {
+        DoubleDouble zReal(0.0);
+        DoubleDouble zImag(0.0);
+
+        int bestN = -1;
+        double bestMagSq = std::numeric_limits<double>::infinity();
+
+        for (int n = 1; n <= maxIterations; ++n)
+        {
+            const DoubleDouble newZReal = zReal * zReal - zImag * zImag + cReal;
+            const DoubleDouble newZImag = (zReal * zImag) * 2.0 + cImag;
+            zReal = newZReal;
+            zImag = newZImag;
+
+            const double zr = approx(zReal);
+            const double zi = approx(zImag);
+            const double magSq = zr * zr + zi * zi;
+
+            if (magSq < bestMagSq)
+            {
+                bestMagSq = magSq;
+                bestN = n;
+            }
+
+            if (magSq > 4.0)
+            {
+                break;
+            }
+        }
+
+        return PeriodCandidateDD{bestN, std::sqrt(bestMagSq)};
+    }
+
+    struct NucleusRefineResultDD
+    {
+        DoubleDouble cReal;
+        DoubleDouble cImag;
+        double finalResidual;
+        bool converged;
+
+        // |d/dc F^p(0,c)| en el núcleo convergido: cuánto se mueve
+        // el valor crítico por unidad de c cerca de este punto. Su
+        // recíproco es una estimación estándar del "radio" (en el
+        // plano c) del componente hiperbólico que tiene este núcleo
+        // como centro — el núcleo exacto es el centro SUPERATRACTOR,
+        // el interior liso y sin detalle del componente; el borde
+        // rico en filamentos autosimilares está a una distancia del
+        // orden de ese radio, no en el propio núcleo (ver
+        // findNearbyNucleus).
+        double dzdcMagnitudeAtNucleus;
+    };
+
+    // Método de Newton sobre g(c)=F^p(0,c): c_(n+1) = c_n -
+    // g(c_n)/g'(c_n) (ver iterateCriticalOrbitDD), en DoubleDouble.
+    // El umbral de convergencia (1e-27) queda cómodamente por
+    // encima del piso real de DoubleDouble (~1e-32 relativo) pero
+    // muy por debajo de lo que un double simple podría alcanzar
+    // (~1e-16) — confirma que se está usando la precisión extra,
+    // no solo cayendo de vuelta a precisión double.
+    NucleusRefineResultDD findNucleusDD(
+        const DoubleDouble& c0Real,
+        const DoubleDouble& c0Imag,
+        int period,
+        int maxNewtonIterations = 60
+    )
+    {
+        DoubleDouble cReal = c0Real;
+        DoubleDouble cImag = c0Imag;
+
+        for (int iter = 0; iter < maxNewtonIterations; ++iter)
+        {
+            DoubleDouble zReal, zImag, dzdcReal, dzdcImag;
+            iterateCriticalOrbitDD(cReal, cImag, period, zReal, zImag, dzdcReal, dzdcImag);
+
+            const double residual = std::hypot(approx(zReal), approx(zImag));
+            const double dzdcMagSqApprox =
+                approx(dzdcReal) * approx(dzdcReal) + approx(dzdcImag) * approx(dzdcImag);
+
+            if (residual < 1e-27)
+            {
+                return NucleusRefineResultDD{cReal, cImag, residual, true, std::sqrt(dzdcMagSqApprox)};
+            }
+
+            if (dzdcMagSqApprox < 1e-280)
+            {
+                // Derivada degenerada -- no se puede seguir (c0 mal
+                // elegido, o coincide con un punto crítico de la
+                // propia iteración).
+                return NucleusRefineResultDD{cReal, cImag, residual, false, 0.0};
+            }
+
+            // delta = z / dzdc (división compleja double-double:
+            // (a+bi)/(c+di) = ((ac+bd)+(bc-ad)i)/(c²+d²)).
+            const DoubleDouble denom = dzdcReal * dzdcReal + dzdcImag * dzdcImag;
+            const DoubleDouble deltaReal = (zReal * dzdcReal + zImag * dzdcImag) / denom;
+            const DoubleDouble deltaImag = (zImag * dzdcReal - zReal * dzdcImag) / denom;
+
+            cReal = cReal - deltaReal;
+            cImag = cImag - deltaImag;
+        }
+
+        DoubleDouble zReal, zImag, dzdcReal, dzdcImag;
+        iterateCriticalOrbitDD(cReal, cImag, period, zReal, zImag, dzdcReal, dzdcImag);
+        const double finalResidual = std::hypot(approx(zReal), approx(zImag));
+        const double dzdcMag = std::hypot(approx(dzdcReal), approx(dzdcImag));
+        return NucleusRefineResultDD{cReal, cImag, finalResidual, finalResidual < 1e-20, dzdcMag};
+    }
 }
 
 
@@ -1950,5 +2136,78 @@ MandelbrotResult generateMandelbrot(
     {
         std::move(pixels),
         static_cast<double>(totalInteresting) / totalPixels
+    };
+}
+
+NucleusSearchResult findNearbyNucleus(
+    const DoubleDouble& centerX,
+    const DoubleDouble& centerY,
+    int maxScanIterations
+)
+{
+    const PeriodCandidateDD candidate = detectPeriodDD(centerX, centerY, maxScanIterations);
+
+    // periodo=1 significa que el acercamiento más fuerte al origen
+    // en toda la órbita es el propio c en n=1 -- el núcleo de un
+    // componente periodo-1 es c=0 EXACTO, el centro trivial de todo
+    // el conjunto (la cardioide principal), no una minicopia
+    // embebida genuina. Confirmado en vivo: este caso saltaba a una
+    // zona cercana a c=0 y se volvía aburrida de inmediato.
+    if (candidate.period <= 1)
+    {
+        return NucleusSearchResult{false, DoubleDouble(0.0), DoubleDouble(0.0), 0, 0.0};
+    }
+
+    const NucleusRefineResultDD refined = findNucleusDD(centerX, centerY, candidate.period);
+
+    if (!refined.converged || refined.dzdcMagnitudeAtNucleus < 1e-280)
+    {
+        return NucleusSearchResult{false, DoubleDouble(0.0), DoubleDouble(0.0), 0, 0.0};
+    }
+
+    const double sizeEstimate = 1.0 / refined.dzdcMagnitudeAtNucleus;
+
+    // El núcleo exacto es el centro superatractor del componente:
+    // liso, sin ningún detalle, y por eso una zona "aburrida" casi
+    // de inmediato si la cámara se centra ahí (confirmado en vivo:
+    // ver la conversación — cada núcleo aceptado se volvía aburrido
+    // en 1-5 segundos, sin excepción). El borde del componente, rico
+    // en filamentos autosimilares (la parte interesante para seguir
+    // el zoom), está a una distancia del orden de sizeEstimate del
+    // núcleo, no en el propio núcleo. Se desplaza el destino hacia
+    // el borde en la misma dirección en la que ya veníamos (del
+    // centro de partida hacia el núcleo, continuada un poco más
+    // allá) — cualquier dirección alrededor del núcleo llega a
+    // borde autosimilar por igual, así que no hace falta una
+    // dirección "correcta" específica, solo evitar quedar
+    // exactamente sobre el núcleo.
+    double dirReal = toDouble(refined.cReal - centerX);
+    double dirImag = toDouble(refined.cImag - centerY);
+    const double dirMag = std::hypot(dirReal, dirImag);
+
+    if (dirMag < 1e-300)
+    {
+        // Búsqueda arrancó prácticamente sobre el propio núcleo:
+        // no hay una dirección "de venida" que continuar. Dirección
+        // fija arbitraria -- cualquiera sirve por igual (ver arriba).
+        dirReal = 0.6;
+        dirImag = 0.8;
+    }
+    else
+    {
+        dirReal /= dirMag;
+        dirImag /= dirMag;
+    }
+
+    constexpr double BOUNDARY_OFFSET_FACTOR = 1.2;
+    const DoubleDouble offsetX = DoubleDouble(dirReal * sizeEstimate * BOUNDARY_OFFSET_FACTOR);
+    const DoubleDouble offsetY = DoubleDouble(dirImag * sizeEstimate * BOUNDARY_OFFSET_FACTOR);
+
+    return NucleusSearchResult{
+        true,
+        refined.cReal + offsetX,
+        refined.cImag + offsetY,
+        candidate.period,
+        sizeEstimate
     };
 }

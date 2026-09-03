@@ -57,3 +57,40 @@ MandelbrotResult generateMandelbrot(
     const MandelbrotConfig& config,
     const std::atomic<bool>* cancelFlag = nullptr
 );
+
+struct NucleusSearchResult
+{
+    bool found;
+
+    // Punto YA DESPLAZADO desde el núcleo exacto hacia el borde del
+    // componente (ver el comentario junto a la implementación): el
+    // núcleo en sí es el centro superatractor, liso y sin detalle,
+    // de la minicopia — el borde rico en filamentos autosimilares
+    // está a una distancia proporcional a sizeEstimate, no en el
+    // propio núcleo. Este es el punto que conviene usar como
+    // próximo destino de cámara, no el núcleo puro.
+    DoubleDouble x;
+    DoubleDouble y;
+
+    int period;
+
+    // Estimación estándar (1/|d/dc F^p(0,c)| en el núcleo) del radio,
+    // en el plano c, del componente hiperbólico encontrado.
+    double sizeEstimate;
+};
+
+// Busca el núcleo exacto (el punto donde la órbita CRÍTICA es
+// periódica de forma exacta) de la minicopia embebida más cercana
+// a (centerX, centerY): escanea la órbita crítica de ese punto en
+// busca de su acercamiento más fuerte al origen (candidato de
+// período), refina con el método de Newton hasta convergencia, y
+// devuelve un punto desplazado hacia el borde del componente (ver
+// NucleusSearchResult) en vez del núcleo puro. found=false si no
+// hay ningún acercamiento suficientemente convincente, o si Newton
+// no converge — quien llama debe usar un respaldo (por ejemplo,
+// saltar a un punto de interés publicado) en ese caso.
+NucleusSearchResult findNearbyNucleus(
+    const DoubleDouble& centerX,
+    const DoubleDouble& centerY,
+    int maxScanIterations
+);

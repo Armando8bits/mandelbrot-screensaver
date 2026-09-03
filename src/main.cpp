@@ -199,6 +199,51 @@ namespace
     constexpr double WAYPOINT_TRANSITION_DURATION_SECONDS = 2.0;
 
     // --------------------------------------------------------
+    // Extensión dinámica de la cadena ("zoom infinito")
+    //
+    // Cuando la cadena PUBLICADA de un objetivo se agota, en vez de
+    // resetear siempre a un objetivo nuevo (un corte visible: la
+    // cámara vuelve de golpe a START_SCALE), primero se intenta
+    // encontrar el núcleo exacto de la minicopia embebida más
+    // cercana al punto que se está mostrando (ver findNearbyNucleus
+    // en mandelbrot.cpp/.hpp — validado contra núcleos conocidos en
+    // el scratchpad antes de conectarlo acá). Si se encuentra uno
+    // creíble, se lo trata como un eslabón MÁS de la cadena —
+    // reutiliza el mismo mecanismo de interpolación gradual que ya
+    // usan los eslabones publicados (waypointBlend más abajo), así
+    // que no hace falta ningún crossfade nuevo: el zoom sigue
+    // "cayendo" hacia adentro de la nueva estructura en vez de
+    // cortar a otra parte. Esto puede repetirse indefinidamente
+    // (cada minicopia contiene copias más chicas todavía), y solo
+    // cae al reset completo cuando la búsqueda no encuentra nada
+    // creíble cerca.
+    // --------------------------------------------------------
+
+    // Qué tan lejos (en múltiplos del scale actual, que es
+    // aproximadamente el radio visible) puede estar un núcleo
+    // encontrado para seguir pareciendo un lugar razonable hacia
+    // el cual continuar el mismo zoom, en vez de un punto ajeno que
+    // obligaría a un paneo que no tiene nada que ver con lo que se
+    // veía en pantalla. Valor elegido con margen (no ajustado en
+    // vivo todavía): suficiente para no rechazar núcleos que caen
+    // apenas fuera del cuadro actual, sin llegar a aceptar
+    // cualquier cosa.
+    constexpr double NUCLEUS_MAX_VISIBLE_DISTANCE_FACTOR = 50.0;
+
+    // Cuánto más profundo (en factor del tamaño natural del
+    // componente recién encontrado — ver NucleusSearchResult::
+    // sizeEstimate en mandelbrot.hpp, el radio en el plano c de esa
+    // minicopia — no del scale actual, que no tiene relación con
+    // el tamaño de ESA minicopia en particular) se sigue zoomeando
+    // antes de buscar el siguiente núcleo. Comparable al salto
+    // típico entre eslabones publicados consecutivos (~10-16x cada
+    // uno en la cadena EJS, medido desde START_SCALE). Elegido más
+    // generoso (1000x) porque acá no hay un "próximo eslabón ya
+    // confirmado" al que caer si esta minicopia se queda sin margen
+    // antes de tiempo.
+    constexpr double DYNAMIC_WAYPOINT_DEPTH_FACTOR = 1e-3;
+
+    // --------------------------------------------------------
     // Transición visual entre objetivos
     //
     // Cuando el zoom llega al límite de un objetivo (o la zona
@@ -911,6 +956,17 @@ int main(int argc, char** argv)
     DoubleDouble waypointTransitionFromX = displayedCenterX;
     DoubleDouble waypointTransitionFromY = displayedCenterY;
 
+    // Waypoint dinámico ("zoom infinito", ver más arriba): activo
+    // cuando la cadena publicada del objetivo actual ya se agotó
+    // pero se encontró un núcleo cercano creíble hacia el cual
+    // seguir zoomeando en vez de resetear. Reemplaza al último
+    // eslabón publicado como destino de waypointBlend mientras esté
+    // activo.
+    bool dynamicWaypointActive = false;
+    DoubleDouble dynamicWaypointX{};
+    DoubleDouble dynamicWaypointY{};
+    double dynamicWaypointThreshold = 0.0;
+
     // Arranca "completa" (sin transición pendiente): el primer
     // fotograma ya debe mostrar el eslabón 0 directamente, no
     // interpolar hacia él.
@@ -970,49 +1026,149 @@ int main(int argc, char** argv)
             TARGETS[visitOrder[visitPosition]]
                 .chain[WAYPOINT_CHAIN_LENGTH - 1].threshold;
 
-        if (scale < targetMinScale || boringSeconds > BORING_TIME_LIMIT_SECONDS)
+        // Si ya hay un waypoint dinámico activo, el límite real de
+        // este objetivo es SU umbral (más profundo que el de la
+        // cadena publicada), no el original.
+        const double effectiveMinScale =
+            dynamicWaypointActive ? dynamicWaypointThreshold : targetMinScale;
+
+        const bool isBored = boringSeconds > BORING_TIME_LIMIT_SECONDS;
+
+        if (scale < effectiveMinScale || isBored)
         {
-            // Congela la vista actual antes de reemplazarla, para
-            // que el salto a START_SCALE se disuelva en vez de
-            // saltar de golpe (ver "Transición visual entre
-            // objetivos" más arriba).
-            renderer.beginTransition();
-            transitionActive = true;
-            transitionElapsed = 0.0;
+            bool extendedDynamically = false;
 
-            ++visitPosition;
-
-            if (visitPosition >= visitOrder.size())
+            // Una zona aburrida no tiene estructura interesante para
+            // empezar: seguir buscando un núcleo ahí no soluciona
+            // nada, así que solo se intenta extender cuando el
+            // límite alcanzado es el de profundidad.
+            // std::to_string trunca a 6 decimales fijos -- inutil
+            // para scale/distancia en zoom profundo (imprime
+            // "0.000000" para cualquier cosa por debajo de ~1e-7).
+            // snprintf con %e dice la magnitud real.
+            auto fmt = [](double v) -> std::string
             {
-                visitPosition = 0;
-                std::shuffle(visitOrder.begin(), visitOrder.end(), rng);
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "%.6e", v);
+                return std::string(buf);
+            };
+
+            if (!isBored)
+            {
+                logError(
+                    "[nucleo] buscando desde centro=(" + fmt(approx(displayedCenterX))
+                    + "," + fmt(approx(displayedCenterY)) + ") scale=" + fmt(scale)
+                );
+
+                const NucleusSearchResult nucleus = findNearbyNucleus(
+                    displayedCenterX, displayedCenterY, MAX_ITERATIONS_CAP
+                );
+
+                if (nucleus.found)
+                {
+                    const double dx = toDouble(nucleus.x - displayedCenterX);
+                    const double dy = toDouble(nucleus.y - displayedCenterY);
+                    const double distance = std::hypot(dx, dy);
+                    const double maxAllowed = scale * NUCLEUS_MAX_VISIBLE_DISTANCE_FACTOR;
+
+                    if (distance < maxAllowed)
+                    {
+                        dynamicWaypointActive = true;
+                        dynamicWaypointX = nucleus.x;
+                        dynamicWaypointY = nucleus.y;
+
+                        // sizeEstimate es el radio natural (en el
+                        // plano c) del componente recién encontrado
+                        // -- juega el mismo papel que START_SCALE
+                        // para el zoom original, así que el próximo
+                        // umbral se ata a ÉL en vez de al scale
+                        // actual (que no tiene relación con el
+                        // tamaño de ESTA minicopia en particular).
+                        dynamicWaypointThreshold =
+                            nucleus.sizeEstimate * DYNAMIC_WAYPOINT_DEPTH_FACTOR;
+
+                        waypointTransitionFromX = displayedCenterX;
+                        waypointTransitionFromY = displayedCenterY;
+                        waypointTransitionElapsed = 0.0;
+
+                        extendedDynamically = true;
+
+                        logError(
+                            "[nucleo] ACEPTADO periodo=" + std::to_string(nucleus.period)
+                            + " scale=" + fmt(scale)
+                            + " distancia=" + fmt(distance)
+                            + " maxPermitida=" + fmt(maxAllowed)
+                            + " sizeEstimate=" + fmt(nucleus.sizeEstimate)
+                            + " nuevoThreshold=" + fmt(dynamicWaypointThreshold)
+                        );
+                    }
+                    else
+                    {
+                        logError(
+                            "[nucleo] RECHAZADO (muy lejos) periodo=" + std::to_string(nucleus.period)
+                            + " scale=" + fmt(scale)
+                            + " distancia=" + fmt(distance)
+                            + " maxPermitida=" + fmt(maxAllowed)
+                        );
+                    }
+                }
+                else
+                {
+                    logError(
+                        "[nucleo] NO ENCONTRADO scale=" + fmt(scale)
+                    );
+                }
+            }
+            else
+            {
+                logError("[nucleo] omitido (zona aburrida) scale=" + fmt(scale));
             }
 
-            scale = START_SCALE;
-            renderScale = 1.0;
-            boringSeconds = 0.0;
-            zoomBoost = 1.0;
+            if (!extendedDynamically)
+            {
+                // Congela la vista actual antes de reemplazarla, para
+                // que el salto a START_SCALE se disuelva en vez de
+                // saltar de golpe (ver "Transición visual entre
+                // objetivos" más arriba).
+                renderer.beginTransition();
+                transitionActive = true;
+                transitionElapsed = 0.0;
 
-            // Evita un zoomFactor sin sentido comparando el scale
-            // profundo del objetivo anterior contra el START_SCALE
-            // recién reiniciado (ver zoomFactor más abajo). Este
-            // salto sí es instantáneo a propósito: ya tiene su
-            // propio crossfade (transitionBlend), así que no hace
-            // falta disimularlo también.
-            lastFrameScale = scale;
-            displayedScale = scale;
-            targetElapsedSeconds = 0.0;
+                ++visitPosition;
 
-            // El objetivo nuevo ya tiene su propio crossfade de
-            // textura (transitionBlend): no hace falta además
-            // interpolar el centro, alcanza con aterrizar
-            // directamente en su primer eslabón.
-            lastActiveWaypoint = 0;
-            displayedCenterX = TARGETS[visitOrder[visitPosition]].chain[0].x;
-            displayedCenterY = TARGETS[visitOrder[visitPosition]].chain[0].y;
-            waypointTransitionFromX = displayedCenterX;
-            waypointTransitionFromY = displayedCenterY;
-            waypointTransitionElapsed = WAYPOINT_TRANSITION_DURATION_SECONDS;
+                if (visitPosition >= visitOrder.size())
+                {
+                    visitPosition = 0;
+                    std::shuffle(visitOrder.begin(), visitOrder.end(), rng);
+                }
+
+                scale = START_SCALE;
+                renderScale = 1.0;
+                boringSeconds = 0.0;
+                zoomBoost = 1.0;
+                dynamicWaypointActive = false;
+
+                // Evita un zoomFactor sin sentido comparando el scale
+                // profundo del objetivo anterior contra el START_SCALE
+                // recién reiniciado (ver zoomFactor más abajo). Este
+                // salto sí es instantáneo a propósito: ya tiene su
+                // propio crossfade (transitionBlend), así que no hace
+                // falta disimularlo también.
+                lastFrameScale = scale;
+                displayedScale = scale;
+                targetElapsedSeconds = 0.0;
+
+                // El objetivo nuevo ya tiene su propio crossfade de
+                // textura (transitionBlend): no hace falta además
+                // interpolar el centro, alcanza con aterrizar
+                // directamente en su primer eslabón.
+                lastActiveWaypoint = 0;
+                displayedCenterX = TARGETS[visitOrder[visitPosition]].chain[0].x;
+                displayedCenterY = TARGETS[visitOrder[visitPosition]].chain[0].y;
+                waypointTransitionFromX = displayedCenterX;
+                waypointTransitionFromY = displayedCenterY;
+                waypointTransitionElapsed = WAYPOINT_TRANSITION_DURATION_SECONDS;
+            }
         }
 
         // Eslabón activo de la cadena: el más profundo cuyo
@@ -1030,12 +1186,24 @@ int main(int argc, char** argv)
             }
         }
 
+        // El waypoint dinámico (si hay uno activo) reemplaza al
+        // último eslabón publicado como destino de la transición —
+        // su propio reinicio de blend ya se disparó en el momento en
+        // que se encontró (ver más arriba), así que acá solo hace
+        // falta elegir la coordenada destino correcta.
+        const DoubleDouble& waypointTargetX = dynamicWaypointActive ? dynamicWaypointX : chain[activeWaypoint].x;
+        const DoubleDouble& waypointTargetY = dynamicWaypointActive ? dynamicWaypointY : chain[activeWaypoint].y;
+
         // Si el eslabón activo cambió desde el fotograma anterior,
         // arranca una nueva transición desde el centro que se
         // estaba mostrando en verdad (no necesariamente el eslabón
         // anterior: podría estar todavía a mitad de camino de una
-        // transición previa) hacia el nuevo eslabón.
-        if (activeWaypoint != lastActiveWaypoint)
+        // transición previa) hacia el nuevo eslabón. Con un waypoint
+        // dinámico activo, activeWaypoint ya no cambia más (scale
+        // quedó por debajo de todos los umbrales publicados), así
+        // que esta rama no vuelve a dispararse — el blend en curso
+        // sigue hacia el destino dinámico sin reiniciarse de más.
+        if (!dynamicWaypointActive && activeWaypoint != lastActiveWaypoint)
         {
             waypointTransitionFromX = displayedCenterX;
             waypointTransitionFromY = displayedCenterY;
@@ -1052,9 +1220,9 @@ int main(int argc, char** argv)
         );
 
         displayedCenterX = waypointTransitionFromX
-            + (chain[activeWaypoint].x - waypointTransitionFromX) * waypointBlend;
+            + (waypointTargetX - waypointTransitionFromX) * waypointBlend;
         displayedCenterY = waypointTransitionFromY
-            + (chain[activeWaypoint].y - waypointTransitionFromY) * waypointBlend;
+            + (waypointTargetY - waypointTransitionFromY) * waypointBlend;
 
         const DoubleDouble& centerX = displayedCenterX;
         const DoubleDouble& centerY = displayedCenterY;

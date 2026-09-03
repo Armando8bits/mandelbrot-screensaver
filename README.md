@@ -26,6 +26,17 @@ Para ejecutarlo:
 build\FractalScreensaver.exe
 ```
 
+## Contribuciones
+
+Este es un proyecto personal hecho como hobby, pero el repositorio es público y toda ayuda es bienvenida — no hace falta ser experto en fractales ni en C++ para aportar algo útil. Algunas formas concretas de ayudar:
+
+- **Reportar bugs**: algo que se cuelga, se ve mal, o se comporta distinto a lo esperado. Un issue con los pasos para reproducirlo (y, si es posible, el sistema operativo/GPU) ya es de mucha ayuda.
+- **Proponer coordenadas nuevas**: puntos de interés adicionales para `TARGETS` en `src/main.cpp`, siempre que vengan de una fuente pública verificable (ver la sección de abajo) — no coordenadas escritas de memoria o adivinadas.
+- **Mejoras de rendimiento o precisión**: el código y sus comentarios documentan bastante del razonamiento detrás de cada decisión; si algo no está claro o creés que hay una forma mejor de resolverlo, abrí un issue para discutirlo antes de un PR grande.
+- **Cualquier otra sugerencia**: si algo te resulta confuso, lento, o simplemente se te ocurre una idea mejor, un issue alcanza — no hace falta que vengas con la solución ya resuelta.
+
+Un pull request o un issue en GitHub es el mejor lugar para cualquiera de estas.
+
 ## Coordenadas del fractal
 
 Los puntos de interés en `src/main.cpp` (arreglo `TARGETS`) no fueron escritos de memoria: se tomaron de fuentes públicas verificables, para evitar que una coordenada imprecisa desvíe la cámara hacia una zona sin estructura al hacer zoom profundo. Cada objetivo es en realidad una **cadena de waypoints** (`chain`): a medida que el zoom se acerca al límite de precisión verificado de una coordenada, se pasa a la siguiente, ya confirmada por la misma fuente para ese mismo lugar (no calculada ni adivinada). El umbral (`threshold`) del último eslabón de cada objetivo es, además, el límite de zoom seguro: al caer por debajo, se pasa al siguiente punto de `TARGETS`.
@@ -50,3 +61,7 @@ Los puntos de interés en `src/main.cpp` (arreglo `TARGETS`) no fueron escritos 
 
 - **Triple Spiral Valley** (`0.088, 0.654`), **Quad Spiral Valley** (`0.274, 0.482`), **Double Scepter Valley** (`0.100, 0.838`) y **Scepter Valley** (`-1.36, 0.005`) — "cusp" en esta notación es una región externa cerca de un punto de tangencia, no una coordenada exacta del borde; sin magnificación documentada. Panorámicos.
   Fuente: [Valley, Mu-Ency at MROB](http://www.mrob.com/pub/muency/valley.html) (Robert Munafo)
+
+## Licencia
+
+MIT — ver [LICENSE](LICENSE).

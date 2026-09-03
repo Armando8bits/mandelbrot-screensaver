@@ -806,11 +806,41 @@ namespace
     }
 
     // Umbral de la heurística de glitch: si el punto "real" (Z_n +
-    // dz_n) sale más de ~1000x más chico que la propia perturbación
-    // dz_n, es que hubo cancelación entre ambos — señal de que la
+    // dz_n) sale más chico que la propia perturbación dz_n por este
+    // factor, es que hubo cancelación entre ambos — señal de que la
     // referencia ya no describe bien la órbita de este píxel en
-    // esta iteración.
-    constexpr double GLITCH_MAGNITUDE_RATIO = 1e-6;
+    // esta iteración, y toca rebasear (ver "Rebasing" junto a
+    // computeEscapePerturbation).
+    //
+    // Subido de 1e-6 a 0.1 tras medir, con datos reales del objetivo
+    // más profundo del proyecto (scale≈1e-17), que el valor viejo
+    // dejaba sin resolver ~57% de los píxeles que escapan cerca del
+    // borde (exhaustaban la órbita de referencia sin nunca disparar
+    // un rebase, porque su cancelación real nunca llegaba a ser tan
+    // severa) — muy por encima de lo que el presupuesto de fallback
+    // de generatePerturbationRows puede cubrir (MAX_FALLBACK_FRACTION
+    // = 5% de la franja, cada llamada acotada a
+    // MAX_FALLBACK_ITERATIONS = 500). El resto terminaba mal: interior
+    // falso (presupuesto agotado) o con una iteración truncada a 500
+    // muy lejos de la real (~5200-5300 en ese objetivo) — exactamente
+    // el tipo de corrupción silenciosa que se ve como manchas planas
+    // sin detalle cerca del final de un ciclo de zoom profundo.
+    //
+    // Rebasear es exacto (no una aproximación) sin importar qué tan
+    // seguido se dispare — no hay costo de precisión por bajar este
+    // umbral, solo el de un reset O(1) de más. Un barrido de valores
+    // (1e-6 a 1.0) contra el resultado exacto en BigFloat, sobre
+    // ~1900 píxeles que escapan de ese mismo objetivo, muestra el
+    // punto óptimo: a 0.1 el porcentaje que necesita fallback baja de
+    // 57% a ~2%, con solo 2 píxeles de 1911 mostrando una diferencia
+    // chica y acotada (1 y 23 iteraciones sobre ~5700-5800) en vez de
+    // resolver exacto — y aun esos 2 ya caían al fallback ANTES de
+    // este cambio, donde el presupuesto/tope actual los daba peor
+    // (interior falso o iteración=500). Pasado cierto punto (probado
+    // en 1.0) rebasear demasiado seguido empeora todo de nuevo (el
+    // fallback sube a 52% y aparecen 19 nuevos mismatches) — 0.1 es
+    // el mínimo de la muestra, no un extremo arbitrario.
+    constexpr double GLITCH_MAGNITUDE_RATIO = 0.1;
 
     // Cuántas iteraciones VERDADERAS (no de índice de referencia)
     // deben pasar desde el último rebase antes de intentar otro

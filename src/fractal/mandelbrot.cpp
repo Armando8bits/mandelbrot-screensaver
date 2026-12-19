@@ -27,6 +27,11 @@ namespace
         // calcularlo (nunca se colorean con la paleta).
         double normalReal = 0.0;
         double normalImag = 0.0;
+
+        // Solo lo pone computeEscapeBigFloatFallback: la órbita cerró
+        // un ciclo (interior seguro), aunque ese fallback haya corrido
+        // con un tope de iteraciones menor que maxIterations.
+        bool cycleDetected = false;
     };
 
     struct PartialStats
@@ -1216,6 +1221,7 @@ namespace
         double di = 0.0;
 
         int iteration = 0;
+        bool cycleDetected = false;
         double zxd = zx.toDouble();
         double zyd = zy.toDouble();
 
@@ -1248,6 +1254,7 @@ namespace
             if (zxd == checkX && zyd == checkY)
             {
                 iteration = maxIterations;
+                cycleDetected = true;
                 break;
             }
 
@@ -1262,7 +1269,7 @@ namespace
 
         const LightingNormal normal = computeLightingNormal(zxd, zyd, dr, di);
 
-        return EscapeResult{iteration, zxd, zyd, normal.re, normal.im};
+        return EscapeResult{iteration, zxd, zyd, normal.re, normal.im, cycleDetected};
     }
 
     template <typename Coord>
@@ -1489,11 +1496,55 @@ namespace
             // necesite corrección.
             if (result.needsFallback)
             {
-                --fallbackBudget;
-                return computeEscapeBigFloatFallback(
-                    centerX, centerY, dcReal, dcImag,
-                    std::min(config.maxIterations, MAX_FALLBACK_ITERATIONS)
-                );
+                const int fallbackCap = std::min(config.maxIterations, MAX_FALLBACK_ITERATIONS);
+
+                // El fallback arranca de cero y corta en fallbackCap:
+                // solo resuelve el píxel si escapa antes de ese tope o
+                // si cierra un ciclo antes. result.escape.iteration es
+                // la iteración a la que la perturbación llegó sin
+                // escapar; si ya pasó el tope, el fallback no puede
+                // verlo escapar. Medido en la cadena EJS (1e-12 a
+                // 1e-25, 1366x768): ninguno de los fallbacks resolvía
+                // nada, y costaban hasta 38 s de CPU por cuadro (a
+                // 1e-25, 5618 píxeles x 500 iteraciones BigFloat).
+                if (result.escape.iteration < fallbackCap)
+                {
+                    --fallbackBudget;
+
+                    EscapeResult fallback = computeEscapeBigFloatFallback(
+                        centerX, centerY, dcReal, dcImag, fallbackCap
+                    );
+
+                    const bool escaped =
+                        fallback.zx * fallback.zx + fallback.zy * fallback.zy > 4.0;
+
+                    if (escaped || fallback.iteration >= config.maxIterations)
+                    {
+                        return fallback;
+                    }
+
+                    // El fallback se detuvo en su tope sin que el píxel
+                    // escapara. Antes ese resultado (iteración 500, |z|
+                    // <= 2) se devolvía tal cual: isInterior lo daba por
+                    // exterior (500 < maxIterations) y el valor suave
+                    // salía ~501, o NaN si |z| < 1 (pintado de negro).
+                    // Medido: en la cadena EJS, entre 139 (1e-12) y
+                    // ~1000 (1e-20, 1e-25) puntos negros falsos por
+                    // cuadro en el exterior; en minicopias de 1e-27 a
+                    // 1e-95, interiores pintados como exterior.
+                    if (fallback.cycleDetected)
+                    {
+                        // Cerró un ciclo: interior seguro.
+                        fallback.iteration = config.maxIterations;
+                        return fallback;
+                    }
+                }
+
+                // Sin resolver: igual que cuando no queda presupuesto,
+                // la perturbación ignora la señal de glitch y sigue.
+                return computeEscapePerturbation(
+                    dcReal, dcImag, orbit, config.maxIterations, false, skipIterations
+                ).escape;
             }
 
             return result.escape;

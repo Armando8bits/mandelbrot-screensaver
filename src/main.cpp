@@ -50,6 +50,15 @@ namespace
     constexpr double ITERATIONS_PER_OCTAVE = 90.0;
     constexpr int MAX_ITERATIONS_CAP = 6000;
 
+    // maxIterations cambia en pasos fijos de esta cantidad, no en
+    // cada fotograma. Si cambiara en cada fotograma, los píxeles
+    // cerca del borde del conjunto (que escapan justo en esa
+    // franja de iteraciones) cambiarían de color de un fotograma al
+    // siguiente: el "hervor" de puntos blancos y negros. Con pasos
+    // fijos los cambios ocurren en bloques espaciados, no a cada
+    // instante. Debe dividir a MAX_ITERATIONS_CAP.
+    constexpr int MAX_ITERATIONS_STEP = 25;
+
     // --------------------------------------------------------
     // Presupuesto de rendimiento
     //
@@ -1231,11 +1240,12 @@ int main(int argc, char** argv)
         // iteraciones hacen falta para conservar el detalle.
         // Esto nunca se reduce por rendimiento: ver el bloque de
         // "Presupuesto de rendimiento" más arriba.
+        const double continuousIterations =
+            BASE_ITERATIONS + ITERATIONS_PER_OCTAVE * std::log2(START_SCALE / scale);
+
         const int maxIterations = std::min(
             MAX_ITERATIONS_CAP,
-            BASE_ITERATIONS + static_cast<int>(
-                ITERATIONS_PER_OCTAVE * std::log2(START_SCALE / scale)
-            )
+            MAX_ITERATIONS_STEP * static_cast<int>(continuousIterations / MAX_ITERATIONS_STEP)
         );
 
         // La resolución interna sí se ajusta dinámicamente: es

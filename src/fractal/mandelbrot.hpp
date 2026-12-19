@@ -5,18 +5,19 @@
 #include <cstdint>
 
 #include "doubledouble.hpp"
+#include "bigfloat.hpp"
 
 struct MandelbrotConfig
 {
     int width;
     int height;
 
-    // centerX/centerY en double-double: por debajo de ~1e-13 de
-    // escala, un double normal ya no distingue puntos vecinos.
-    // scale sigue siendo un double normal porque no sufre
+    // centerX/centerY en BigFloat (~462 dígitos): un double-double
+    // ya no alcanza para ubicar píxeles por debajo de ~1e-30 de
+    // escala. scale sigue siendo un double normal porque no sufre
     // cancelación (es solo una magnitud, no una posición).
-    DoubleDouble centerX;
-    DoubleDouble centerY;
+    BigFloat centerX;
+    BigFloat centerY;
 
     double scale;
 
@@ -69,8 +70,8 @@ struct NucleusSearchResult
     // está a una distancia proporcional a sizeEstimate, no en el
     // propio núcleo. Este es el punto que conviene usar como
     // próximo destino de cámara, no el núcleo puro.
-    DoubleDouble x;
-    DoubleDouble y;
+    BigFloat x;
+    BigFloat y;
 
     int period;
 
@@ -90,7 +91,7 @@ struct NucleusSearchResult
 // no converge — quien llama debe usar un respaldo (por ejemplo,
 // saltar a un punto de interés publicado) en ese caso.
 NucleusSearchResult findNearbyNucleus(
-    const DoubleDouble& centerX,
-    const DoubleDouble& centerY,
+    const BigFloat& centerX,
+    const BigFloat& centerY,
     int maxScanIterations
 );

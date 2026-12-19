@@ -238,6 +238,46 @@ public:
         return result;
     }
 
+    // Recíproco por Newton: x ← x·(2 − b·x). Cada paso duplica los
+    // bits correctos; arrancando de un double (~53 bits), 6 pasos
+    // cubren los ~1536 bits de la mantisa. Solo usa suma, resta y
+    // multiplicación, así que no hace falta una división de mantisas.
+    BigFloat reciprocal() const
+    {
+        if (isZero())
+        {
+            return BigFloat();
+        }
+
+        const double approx = toDouble();
+        BigFloat x = fromDouble(1.0 / approx);
+        const BigFloat two = fromDouble(2.0);
+
+        for (int step = 0; step < 6; ++step)
+        {
+            x = x * (two - *this * x);
+        }
+
+        return x;
+    }
+
+    BigFloat operator/(const BigFloat& other) const
+    {
+        return *this * other.reciprocal();
+    }
+
+    bool operator==(const BigFloat& other) const
+    {
+        return negative_ == other.negative_ &&
+               exponent_ == other.exponent_ &&
+               mantissa_ == other.mantissa_;
+    }
+
+    bool operator!=(const BigFloat& other) const
+    {
+        return !(*this == other);
+    }
+
 private:
     bool negative_;
     std::array<uint32_t, LIMB_COUNT> mantissa_;

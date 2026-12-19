@@ -942,8 +942,8 @@ int main(int argc, char** argv)
     {
         framebufferWidth,
         framebufferHeight,
-        TARGETS[visitOrder[0]].chain[0].x,
-        TARGETS[visitOrder[0]].chain[0].y,
+        BigFloat::fromDoubleDouble(TARGETS[visitOrder[0]].chain[0].x),
+        BigFloat::fromDoubleDouble(TARGETS[visitOrder[0]].chain[0].y),
         START_SCALE,
         BASE_ITERATIONS,
         true
@@ -978,12 +978,12 @@ int main(int argc, char** argv)
     // waypoints (ver WAYPOINT_TRANSITION_DURATION_SECONDS). Arranca
     // ya en el primer eslabón del primer objetivo, igual que
     // initialConfig más arriba.
-    DoubleDouble displayedCenterX = TARGETS[visitOrder[0]].chain[0].x;
-    DoubleDouble displayedCenterY = TARGETS[visitOrder[0]].chain[0].y;
+    BigFloat displayedCenterX = BigFloat::fromDoubleDouble(TARGETS[visitOrder[0]].chain[0].x);
+    BigFloat displayedCenterY = BigFloat::fromDoubleDouble(TARGETS[visitOrder[0]].chain[0].y);
 
     int lastActiveWaypoint = 0;
-    DoubleDouble waypointTransitionFromX = displayedCenterX;
-    DoubleDouble waypointTransitionFromY = displayedCenterY;
+    BigFloat waypointTransitionFromX = displayedCenterX;
+    BigFloat waypointTransitionFromY = displayedCenterY;
 
     // Waypoint dinámico ("zoom infinito", ver más arriba): activo
     // cuando la cadena publicada del objetivo actual ya se agotó
@@ -992,8 +992,8 @@ int main(int argc, char** argv)
     // eslabón publicado como destino de waypointBlend mientras esté
     // activo.
     bool dynamicWaypointActive = false;
-    DoubleDouble dynamicWaypointX{};
-    DoubleDouble dynamicWaypointY{};
+    BigFloat dynamicWaypointX{};
+    BigFloat dynamicWaypointY{};
     double dynamicWaypointThreshold = 0.0;
 
     // Arranca "completa" (sin transición pendiente): el primer
@@ -1085,8 +1085,8 @@ int main(int argc, char** argv)
             if (!isBored)
             {
                 logError(
-                    "[nucleo] buscando desde centro=(" + fmt(approx(displayedCenterX))
-                    + "," + fmt(approx(displayedCenterY)) + ") scale=" + fmt(scale)
+                    "[nucleo] buscando desde centro=(" + fmt(displayedCenterX.toDouble())
+                    + "," + fmt(displayedCenterY.toDouble()) + ") scale=" + fmt(scale)
                 );
 
                 const NucleusSearchResult nucleus = findNearbyNucleus(
@@ -1095,8 +1095,8 @@ int main(int argc, char** argv)
 
                 if (nucleus.found)
                 {
-                    const double dx = toDouble(nucleus.x - displayedCenterX);
-                    const double dy = toDouble(nucleus.y - displayedCenterY);
+                    const double dx = (nucleus.x - displayedCenterX).toDouble();
+                    const double dy = (nucleus.y - displayedCenterY).toDouble();
                     const double distance = std::hypot(dx, dy);
                     const double maxAllowed = scale * NUCLEUS_MAX_VISIBLE_DISTANCE_FACTOR;
 
@@ -1192,8 +1192,8 @@ int main(int argc, char** argv)
                 // interpolar el centro, alcanza con aterrizar
                 // directamente en su primer eslabón.
                 lastActiveWaypoint = 0;
-                displayedCenterX = TARGETS[visitOrder[visitPosition]].chain[0].x;
-                displayedCenterY = TARGETS[visitOrder[visitPosition]].chain[0].y;
+                displayedCenterX = BigFloat::fromDoubleDouble(TARGETS[visitOrder[visitPosition]].chain[0].x);
+                displayedCenterY = BigFloat::fromDoubleDouble(TARGETS[visitOrder[visitPosition]].chain[0].y);
                 waypointTransitionFromX = displayedCenterX;
                 waypointTransitionFromY = displayedCenterY;
                 waypointTransitionElapsed = WAYPOINT_TRANSITION_DURATION_SECONDS;
@@ -1220,8 +1220,10 @@ int main(int argc, char** argv)
         // su propio reinicio de blend ya se disparó en el momento en
         // que se encontró (ver más arriba), así que acá solo hace
         // falta elegir la coordenada destino correcta.
-        const DoubleDouble& waypointTargetX = dynamicWaypointActive ? dynamicWaypointX : chain[activeWaypoint].x;
-        const DoubleDouble& waypointTargetY = dynamicWaypointActive ? dynamicWaypointY : chain[activeWaypoint].y;
+        const BigFloat waypointTargetX =
+            dynamicWaypointActive ? dynamicWaypointX : BigFloat::fromDoubleDouble(chain[activeWaypoint].x);
+        const BigFloat waypointTargetY =
+            dynamicWaypointActive ? dynamicWaypointY : BigFloat::fromDoubleDouble(chain[activeWaypoint].y);
 
         // Si el eslabón activo cambió desde el fotograma anterior,
         // arranca una nueva transición desde el centro que se
@@ -1248,13 +1250,15 @@ int main(int argc, char** argv)
             waypointTransitionElapsed / WAYPOINT_TRANSITION_DURATION_SECONDS, 0.0, 1.0
         );
 
-        displayedCenterX = waypointTransitionFromX
-            + (waypointTargetX - waypointTransitionFromX) * waypointBlend;
-        displayedCenterY = waypointTransitionFromY
-            + (waypointTargetY - waypointTransitionFromY) * waypointBlend;
+        const BigFloat blendFactor = BigFloat::fromDouble(waypointBlend);
 
-        const DoubleDouble& centerX = displayedCenterX;
-        const DoubleDouble& centerY = displayedCenterY;
+        displayedCenterX = waypointTransitionFromX
+            + (waypointTargetX - waypointTransitionFromX) * blendFactor;
+        displayedCenterY = waypointTransitionFromY
+            + (waypointTargetY - waypointTransitionFromY) * blendFactor;
+
+        const BigFloat& centerX = displayedCenterX;
+        const BigFloat& centerY = displayedCenterY;
 
         // Cuanto más cerca del borde del fractal estamos, más
         // iteraciones hacen falta para conservar el detalle.
@@ -1461,7 +1465,7 @@ int main(int argc, char** argv)
         char coordText[64];
         std::snprintf(
             coordText, sizeof(coordText), "C:%.10e %.10e",
-            toDouble(displayedCenterX), toDouble(displayedCenterY)
+            displayedCenterX.toDouble(), displayedCenterY.toDouble()
         );
 
         renderer.render(

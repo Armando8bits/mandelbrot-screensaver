@@ -1871,29 +1871,36 @@ namespace
     // es el punto c donde la órbita CRÍTICA (arranca en z=0) es
     // EXACTAMENTE periódica: F^p(0,c)=0 para algún período p — el
     // centro exacto de una copia en miniatura del propio conjunto.
-    // Validado en el scratchpad (test_nucleus_newton.cpp,
-    // test_period_detect.cpp) contra núcleos conocidos (c=-1
-    // periodo 2, c≈-1.7549 periodo 3, etc.) antes de portar esta
-    // versión en DoubleDouble — alcanza para seguir más allá de
-    // donde un double simple pierde precisión (igual que el resto
-    // del renderizador en zoom profundo), sin necesitar BigFloat
-    // completo para esto en particular.
+    // Todo en BigFloat: la versión anterior en DoubleDouble no podía
+    // ubicar núcleos de minicopias más chicas que ~1e-30.
+    //
+    // Las tres funciones aceptan cancelFlag (el mismo patrón que
+    // generateMandelbrot): main.cpp corre la búsqueda en un hilo
+    // aparte y la cancela si cambia de objetivo o si el programa
+    // termina. Se revisa en cada iteración de la órbita, así que la
+    // cancelación tarda una iteración BigFloat (microsegundos).
     // --------------------------------------------------------
+
+    bool searchCancelled(const std::atomic<bool>* cancelFlag)
+    {
+        return cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+    }
 
     // Órbita crítica de c (z_0 = 0) en BigFloat, junto con su derivada
     // d/dc z_n. Se usa en BigFloat (y no en double-double) porque para
     // encontrar el núcleo exacto de una minicopia de escala ~s hace
     // falta c con error << s, y por debajo de ~1e-30 eso ya no entra
-    // en double-double.
+    // en double-double. Devuelve false si se canceló a mitad de camino.
     //   z_(n+1) = z_n² + c,   d_(n+1) = 2·z_n·d_n + 1,   d_0 = 0
-    void iterateCriticalOrbitBF(
+    bool iterateCriticalOrbitBF(
         const BigFloat& cReal,
         const BigFloat& cImag,
         int period,
         BigFloat& zRealOut,
         BigFloat& zImagOut,
         BigFloat& dzdcRealOut,
-        BigFloat& dzdcImagOut
+        BigFloat& dzdcImagOut,
+        const std::atomic<bool>* cancelFlag = nullptr
     )
     {
         const BigFloat two = BigFloat::fromDouble(2.0);
@@ -1906,6 +1913,11 @@ namespace
 
         for (int i = 0; i < period; ++i)
         {
+            if (searchCancelled(cancelFlag))
+            {
+                return false;
+            }
+
             const BigFloat newDzdcReal = (zReal * dzdcReal - zImag * dzdcImag) * two + one;
             const BigFloat newDzdcImag = (zReal * dzdcImag + zImag * dzdcReal) * two;
 
@@ -1922,6 +1934,7 @@ namespace
         zImagOut = zImag;
         dzdcRealOut = dzdcReal;
         dzdcImagOut = dzdcImag;
+        return true;
     }
 
     struct PeriodCandidateBF
@@ -1937,7 +1950,8 @@ namespace
     PeriodCandidateBF detectPeriodBF(
         const BigFloat& cReal,
         const BigFloat& cImag,
-        int maxIterations
+        int maxIterations,
+        const std::atomic<bool>* cancelFlag = nullptr
     )
     {
         const BigFloat two = BigFloat::fromDouble(2.0);
@@ -1950,6 +1964,11 @@ namespace
 
         for (int n = 1; n <= maxIterations; ++n)
         {
+            if (searchCancelled(cancelFlag))
+            {
+                return PeriodCandidateBF{-1, std::numeric_limits<double>::infinity()};
+            }
+
             const BigFloat newZReal = zReal * zReal - zImag * zImag + cReal;
             const BigFloat newZImag = (zReal * zImag) * two + cImag;
             zReal = newZReal;
@@ -1986,13 +2005,26 @@ namespace
     };
 
     // Newton sobre g(c) = F^p(0,c): c ← c − g(c)/g'(c), en BigFloat.
-    // Converge cuando el paso es menor que 1e-50 (relativo a |c|, que
-    // es ~1): con 462 dígitos de margen, eso deja de sobra precisión
-    // para el centro de cualquier minicopia que el zoom alcance.
+    //
+    // El criterio de convergencia es el residuo |z_p|, que es RELATIVO
+    // a la escala del componente: cerca del núcleo, z_p ≈ (dz/dc)·(c −
+    // núcleo), así que |z_p| ≈ |c − núcleo| / u, con u = 1/|dz/dc|.
+    // |z_p| < NEWTON_RESIDUAL_TOLERANCE deja c a menos de 1e-30·u del
+    // núcleo a cualquier profundidad; el piso de redondeo de BigFloat
+    // (~1e-462/u) no molesta hasta u ~ 1e-400.
+    //
+    // Antes el criterio era absoluto (paso < 1e-50) y fallaba con
+    // componentes más chicos que eso: todos los pasos ya medían menos
+    // de 1e-50, así que el primero se daba por convergido. Medido con
+    // los minibrots reales de período 100-160 junto a c=-2 (u de 6e-60
+    // a 4e-96): el resultado quedaba a 0.3·u del núcleo, otro punto.
+    constexpr double NEWTON_RESIDUAL_TOLERANCE = 1e-30;
+
     NucleusRefineResultBF findNucleusBF(
         const BigFloat& c0Real,
         const BigFloat& c0Imag,
         int period,
+        const std::atomic<bool>* cancelFlag = nullptr,
         int maxNewtonIterations = 60
     )
     {
@@ -2002,12 +2034,23 @@ namespace
         for (int iter = 0; iter < maxNewtonIterations; ++iter)
         {
             BigFloat zReal, zImag, dzdcReal, dzdcImag;
-            iterateCriticalOrbitBF(cReal, cImag, period, zReal, zImag, dzdcReal, dzdcImag);
 
-            const double dzdcMagSq =
-                dzdcReal.toDouble() * dzdcReal.toDouble() + dzdcImag.toDouble() * dzdcImag.toDouble();
+            if (!iterateCriticalOrbitBF(cReal, cImag, period, zReal, zImag, dzdcReal, dzdcImag, cancelFlag))
+            {
+                return NucleusRefineResultBF{cReal, cImag, false, 0.0};
+            }
 
-            if (!(dzdcMagSq > 1e-280))
+            // hypot y no la suma de cuadrados: |dz/dc|² desborda un
+            // double desde |dz/dc| ~ 1e154 (núcleos de tamaño < 1e-154).
+            const double residual = std::hypot(zReal.toDouble(), zImag.toDouble());
+            const double dzdcMag = std::hypot(dzdcReal.toDouble(), dzdcImag.toDouble());
+
+            if (residual < NEWTON_RESIDUAL_TOLERANCE)
+            {
+                return NucleusRefineResultBF{cReal, cImag, true, dzdcMag};
+            }
+
+            if (!(dzdcMag > 1e-140))
             {
                 // Derivada degenerada: c0 mal elegido o punto crítico.
                 return NucleusRefineResultBF{cReal, cImag, false, 0.0};
@@ -2020,17 +2063,6 @@ namespace
 
             cReal = cReal - deltaReal;
             cImag = cImag - deltaImag;
-
-            const double stepMag = std::hypot(deltaReal.toDouble(), deltaImag.toDouble());
-
-            if (stepMag < 1e-50)
-            {
-                BigFloat zFinalReal, zFinalImag, dFinalReal, dFinalImag;
-                iterateCriticalOrbitBF(cReal, cImag, period, zFinalReal, zFinalImag, dFinalReal, dFinalImag);
-
-                const double dMag = std::hypot(dFinalReal.toDouble(), dFinalImag.toDouble());
-                return NucleusRefineResultBF{cReal, cImag, true, dMag};
-            }
         }
 
         return NucleusRefineResultBF{cReal, cImag, false, 0.0};
@@ -2158,10 +2190,11 @@ MandelbrotResult generateMandelbrot(
 NucleusSearchResult findNearbyNucleus(
     const BigFloat& centerX,
     const BigFloat& centerY,
-    int maxScanIterations
+    int maxScanIterations,
+    const std::atomic<bool>* cancelFlag
 )
 {
-    const PeriodCandidateBF candidate = detectPeriodBF(centerX, centerY, maxScanIterations);
+    const PeriodCandidateBF candidate = detectPeriodBF(centerX, centerY, maxScanIterations, cancelFlag);
 
     // periodo=1: el acercamiento más fuerte es el propio c en n=1; el
     // núcleo de un componente periodo-1 es c=0 exacto (la cardioide
@@ -2172,7 +2205,7 @@ NucleusSearchResult findNearbyNucleus(
         return NucleusSearchResult{false, BigFloat(), BigFloat(), 0, 0.0};
     }
 
-    const NucleusRefineResultBF refined = findNucleusBF(centerX, centerY, candidate.period);
+    const NucleusRefineResultBF refined = findNucleusBF(centerX, centerY, candidate.period, cancelFlag);
 
     if (!refined.converged || refined.dzdcMagnitudeAtNucleus < 1e-280)
     {

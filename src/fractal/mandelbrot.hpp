@@ -90,8 +90,14 @@ struct NucleusSearchResult
 // hay ningún acercamiento suficientemente convincente, o si Newton
 // no converge — quien llama debe usar un respaldo (por ejemplo,
 // saltar a un punto de interés publicado) en ese caso.
+//
+// Es cara (todo en BigFloat: ~0.1-0.6 s con los períodos de los
+// objetivos actuales, y crece con el período), así que main.cpp la
+// corre en un hilo aparte. Si cancelFlag pasa a true, corta en la
+// siguiente iteración y devuelve found=false.
 NucleusSearchResult findNearbyNucleus(
     const BigFloat& centerX,
     const BigFloat& centerY,
-    int maxScanIterations
+    int maxScanIterations,
+    const std::atomic<bool>* cancelFlag = nullptr
 );

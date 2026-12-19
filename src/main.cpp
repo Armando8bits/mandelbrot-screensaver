@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <exception>
+#include <future>
 #include <iostream>
 #include <mutex>
 #include <random>
@@ -48,10 +50,12 @@ namespace
     // fases finales, dando la falsa sensación de que el zoom
     // había "terminado" en vez de seguir revelando detalle.
     constexpr double ITERATIONS_PER_OCTAVE = 90.0;
-    // Techo de iteraciones. Con 6000 el detalle se cortaba hacia
-    // 1e-24 (a 1e-25 cambiaba ~3% de los píxeles frente a 30000). El
-    // coste extra solo aparece en encuadres más profundos que 1e-22;
-    // por debajo, maxIterations sigue la fórmula normal.
+    // Techo de iteraciones. Con 6000 la fórmula de abajo llegaba al
+    // techo en scale ~8.7e-20 y desde ahí el detalle se cortaba (a
+    // 1e-25 cambiaba ~3% de los píxeles frente a 30000). Con 30000 el
+    // techo recién se alcanza en scale ~1e-99; hasta entonces
+    // maxIterations sigue la fórmula, así que el coste extra solo
+    // aparece en encuadres más profundos que ~1e-19.
     constexpr int MAX_ITERATIONS_CAP = 30000;
 
     // maxIterations cambia en pasos fijos de esta cantidad, no en
@@ -269,6 +273,16 @@ namespace
     // confirmado" al que caer si esta minicopia se queda sin margen
     // antes de tiempo.
     constexpr double DYNAMIC_WAYPOINT_DEPTH_FACTOR = 1e-3;
+
+    // Cuánto antes del umbral de profundidad (en factor de scale) se
+    // lanza la búsqueda del próximo núcleo (ver NucleusSearch). Con el
+    // zoom a velocidad normal (x2.46 por segundo, ver
+    // ZOOM_SPEED_PER_SECOND), 16x son ~3 s de ventaja, de sobra para
+    // los ~0.1-0.6 s que tarda la búsqueda con los objetivos actuales.
+    // El resultado no depende de scale (solo del centro, que para
+    // entonces ya está quieto), así que lanzarla antes no cambia lo
+    // que encuentra.
+    constexpr double NUCLEUS_SEARCH_LEAD_FACTOR = 16.0;
 
     // --------------------------------------------------------
     // Transición visual entre objetivos
@@ -635,6 +649,107 @@ namespace
         std::mutex resultMutex_;
         FractalFrame latestFrame_{};
         bool hasResult_ = false;
+    };
+
+    // --------------------------------------------------------
+    // Búsqueda de núcleos en segundo plano
+    //
+    // findNearbyNucleus trabaja en BigFloat y tarda ~0.1-0.6 s con
+    // los períodos de los objetivos actuales (medido: período 2624,
+    // 0.6 s), contra ~5 ms de la versión DoubleDouble anterior; el
+    // costo crece con el período, y el período crece con la
+    // profundidad. En el hilo principal eso congelaba la imagen cada
+    // vez que se buscaba un núcleo. Acá corre en un hilo propio (uno
+    // por búsqueda: hay una cada varios segundos como mucho). Ver
+    // NUCLEUS_SEARCH_LEAD_FACTOR para cuándo se lanza.
+    // --------------------------------------------------------
+    struct NucleusSearchOutcome
+    {
+        NucleusSearchResult result;
+        double seconds;
+    };
+
+    class NucleusSearch
+    {
+    public:
+        NucleusSearch() = default;
+        NucleusSearch(const NucleusSearch&) = delete;
+        NucleusSearch& operator=(const NucleusSearch&) = delete;
+
+        ~NucleusSearch()
+        {
+            cancel();
+        }
+
+        // Hay una búsqueda lanzada desde (x, y) cuyo resultado todavía
+        // no se tomó (en curso o ya terminada). Una lanzada desde otro
+        // centro no cuenta: su resultado ya no describe lo que se ve.
+        bool pendingFrom(const BigFloat& x, const BigFloat& y) const
+        {
+            return future_.valid() && originX_ == x && originY_ == y;
+        }
+
+        // Lanza una búsqueda desde (x, y), cancelando la anterior si
+        // la hubiera. x e y se copian: el hilo no comparte nada con
+        // el bucle principal salvo cancelFlag_.
+        void start(const BigFloat& x, const BigFloat& y, int maxScanIterations)
+        {
+            cancel();
+            cancelFlag_.store(false, std::memory_order_relaxed);
+            originX_ = x;
+            originY_ = y;
+
+            future_ = std::async(std::launch::async, [this, x, y, maxScanIterations]
+            {
+                const auto t0 = std::chrono::steady_clock::now();
+                NucleusSearchResult result = findNearbyNucleus(x, y, maxScanIterations, &cancelFlag_);
+                const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - t0;
+                return NucleusSearchOutcome{std::move(result), elapsed.count()};
+            });
+        }
+
+        // Si la búsqueda ya terminó, deja el resultado en out y
+        // devuelve true (pending() pasa a false). No bloquea.
+        bool tryTakeResult(NucleusSearchOutcome& out)
+        {
+            if (!future_.valid() ||
+                future_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            {
+                return false;
+            }
+
+            try
+            {
+                out = future_.get();
+            }
+            catch (const std::exception& e)
+            {
+                logError(std::string("NucleusSearch: ") + e.what());
+                out = NucleusSearchOutcome{NucleusSearchResult{false, BigFloat(), BigFloat(), 0, 0.0}, 0.0};
+            }
+
+            return true;
+        }
+
+        // Descarta la búsqueda pendiente, si hay. Espera a que el hilo
+        // termine, pero eso tarda una iteración BigFloat
+        // (microsegundos): findNearbyNucleus revisa cancelFlag_ en
+        // cada iteración de la órbita.
+        void cancel()
+        {
+            if (future_.valid())
+            {
+                cancelFlag_.store(true, std::memory_order_relaxed);
+                future_.wait();
+                future_ = std::future<NucleusSearchOutcome>();
+            }
+        }
+
+    private:
+        std::atomic<bool> cancelFlag_{false};
+        std::future<NucleusSearchOutcome> future_;
+        BigFloat originX_{};
+        BigFloat originY_{};
     };
 
     // Algunos sistemas reposicionan el cursor más de una vez al
@@ -1004,6 +1119,10 @@ int main(int argc, char** argv)
     FractalWorker worker;
     worker.start();
 
+    // Declarada después de worker, así que se destruye antes: su
+    // destructor cancela una búsqueda en curso y espera al hilo.
+    NucleusSearch nucleusSearch;
+
     // --------------------------------------------------------
     // Loop principal
     // --------------------------------------------------------
@@ -1063,38 +1182,71 @@ int main(int argc, char** argv)
 
         const bool isBored = boringSeconds > BORING_TIME_LIMIT_SECONDS;
 
+        // std::to_string trunca a 6 decimales fijos -- inutil
+        // para scale/distancia en zoom profundo (imprime
+        // "0.000000" para cualquier cosa por debajo de ~1e-7).
+        // snprintf con %e dice la magnitud real.
+        auto fmt = [](double v) -> std::string
+        {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.6e", v);
+            return std::string(buf);
+        };
+
+        const auto startNucleusSearch = [&]
+        {
+            logError(
+                "[nucleo] buscando desde centro=(" + fmt(displayedCenterX.toDouble())
+                + "," + fmt(displayedCenterY.toDouble()) + ") scale=" + fmt(scale)
+            );
+
+            nucleusSearch.start(displayedCenterX, displayedCenterY, MAX_ITERATIONS_CAP);
+        };
+
+        // Lanzamiento de la búsqueda de núcleo (ver NucleusSearch y
+        // NUCLEUS_SEARCH_LEAD_FACTOR): un poco antes del umbral y solo
+        // con el centro quieto (sin transición de waypoint en curso),
+        // porque la búsqueda parte del centro actual. Si después el
+        // centro cambia, la búsqueda queda vieja (ver pendingFrom) y
+        // este mismo bloque la relanza desde el centro nuevo en
+        // cuanto termina su transición.
+        const bool centerSettled =
+            waypointTransitionElapsed >= WAYPOINT_TRANSITION_DURATION_SECONDS;
+
+        if (!isBored && centerSettled &&
+            scale < effectiveMinScale * NUCLEUS_SEARCH_LEAD_FACTOR &&
+            !nucleusSearch.pendingFrom(displayedCenterX, displayedCenterY))
+        {
+            startNucleusSearch();
+        }
+
         if (scale < effectiveMinScale || isBored)
         {
             bool extendedDynamically = false;
+
+            // Todavía no hay un resultado para el centro actual (la
+            // búsqueda sigue en curso, o el centro todavía se movía):
+            // el zoom sigue y se decide en un fotograma posterior, en
+            // vez de congelar la imagen esperando.
+            bool waitingForNucleus = false;
 
             // Una zona aburrida no tiene estructura interesante para
             // empezar: seguir buscando un núcleo ahí no soluciona
             // nada, así que solo se intenta extender cuando el
             // límite alcanzado es el de profundidad.
-            // std::to_string trunca a 6 decimales fijos -- inutil
-            // para scale/distancia en zoom profundo (imprime
-            // "0.000000" para cualquier cosa por debajo de ~1e-7).
-            // snprintf con %e dice la magnitud real.
-            auto fmt = [](double v) -> std::string
-            {
-                char buf[32];
-                std::snprintf(buf, sizeof(buf), "%.6e", v);
-                return std::string(buf);
-            };
-
             if (!isBored)
             {
-                logError(
-                    "[nucleo] buscando desde centro=(" + fmt(displayedCenterX.toDouble())
-                    + "," + fmt(displayedCenterY.toDouble()) + ") scale=" + fmt(scale)
-                );
+                NucleusSearchOutcome outcome{};
 
-                const NucleusSearchResult nucleus = findNearbyNucleus(
-                    displayedCenterX, displayedCenterY, MAX_ITERATIONS_CAP
-                );
-
-                if (nucleus.found)
+                if (!nucleusSearch.pendingFrom(displayedCenterX, displayedCenterY) ||
+                    !nucleusSearch.tryTakeResult(outcome))
                 {
+                    waitingForNucleus = true;
+                }
+                else if (outcome.result.found)
+                {
+                    const NucleusSearchResult& nucleus = outcome.result;
+
                     const double dx = (nucleus.x - displayedCenterX).toDouble();
                     const double dy = (nucleus.y - displayedCenterY).toDouble();
                     const double distance = std::hypot(dx, dy);
@@ -1129,6 +1281,7 @@ int main(int argc, char** argv)
                             + " maxPermitida=" + fmt(maxAllowed)
                             + " sizeEstimate=" + fmt(nucleus.sizeEstimate)
                             + " nuevoThreshold=" + fmt(dynamicWaypointThreshold)
+                            + " busqueda=" + fmt(outcome.seconds) + "s"
                         );
                     }
                     else
@@ -1138,6 +1291,7 @@ int main(int argc, char** argv)
                             + " scale=" + fmt(scale)
                             + " distancia=" + fmt(distance)
                             + " maxPermitida=" + fmt(maxAllowed)
+                            + " busqueda=" + fmt(outcome.seconds) + "s"
                         );
                     }
                 }
@@ -1145,15 +1299,19 @@ int main(int argc, char** argv)
                 {
                     logError(
                         "[nucleo] NO ENCONTRADO scale=" + fmt(scale)
+                        + " busqueda=" + fmt(outcome.seconds) + "s"
                     );
                 }
             }
             else
             {
+                // La búsqueda anticipada (si había una) era para este
+                // objetivo, que se abandona.
+                nucleusSearch.cancel();
                 logError("[nucleo] omitido (zona aburrida) scale=" + fmt(scale));
             }
 
-            if (!extendedDynamically)
+            if (!extendedDynamically && !waitingForNucleus)
             {
                 // Congela la vista actual antes de reemplazarla, para
                 // que el salto a START_SCALE se disuelva en vez de
@@ -1455,10 +1613,10 @@ int main(int argc, char** argv)
         // magnificación real (START_SCALE/scale, no acotada por
         // MAX_DIGITAL_ZOOM_FACTOR como zoomFactor: esa cota es solo
         // para el recorte de textura, no para lo que se reporta acá)
-        // y las coordenadas del centro. displayedCenterX/Y ya vienen
-        // en DoubleDouble; toDouble() alcanza y sobra para mostrar
-        // ~15 dígitos significativos en pantalla — más que eso ni
-        // cabe ni aporta nada a simple vista.
+        // y las coordenadas del centro. displayedCenterX/Y están en
+        // BigFloat; toDouble() alcanza y sobra para mostrar ~15
+        // dígitos significativos en pantalla — más que eso ni cabe
+        // ni aporta nada a simple vista.
         char zoomText[32];
         std::snprintf(zoomText, sizeof(zoomText), "Z:%.2e", START_SCALE / scale);
 

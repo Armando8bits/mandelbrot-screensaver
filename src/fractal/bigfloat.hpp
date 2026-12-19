@@ -243,6 +243,13 @@ public:
     // bits correctos; arrancando de un double (~53 bits), 6 pasos
     // cubren los ~1536 bits de la mantisa. Solo usa suma, resta y
     // multiplicación, así que no hace falta una división de mantisas.
+    //
+    // La semilla sale solo de la mantisa (en [0.5, 1)) y el exponente
+    // se resta aparte. Sacarla de toDouble() fallaba fuera del rango
+    // de double (|valor| < ~1e-308 o > ~1e308): la semilla quedaba en
+    // 0 o en infinito y el recíproco valía 0. Eso pasa, por ejemplo,
+    // con |dz/dc|² de un núcleo de tamaño < 1e-154 (ver findNucleusBF
+    // en mandelbrot.cpp).
     BigFloat reciprocal() const
     {
         if (isZero())
@@ -250,8 +257,14 @@ public:
             return BigFloat();
         }
 
-        const double approx = toDouble();
-        BigFloat x = fromDouble(1.0 / approx);
+        const uint64_t top64 =
+            (static_cast<uint64_t>(mantissa_[0]) << 32) | mantissa_[1];
+        const double mantissa = static_cast<double>(top64) * std::ldexp(1.0, -64);
+
+        BigFloat x = fromDouble(1.0 / mantissa);
+        x.exponent_ -= exponent_;
+        x.negative_ = negative_;
+
         const BigFloat two = fromDouble(2.0);
 
         for (int step = 0; step < 6; ++step)

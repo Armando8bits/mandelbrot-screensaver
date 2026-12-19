@@ -85,6 +85,15 @@ namespace
     // más (pero tarda más en reaccionar a un objetivo nuevo).
     constexpr double COLOR_RANGE_SMOOTHING = 0.9;
 
+    // Si la escala cambia más de este factor entre dos llamadas, el
+    // rango suavizado se reinicia en vez de arrastrarse hacia el
+    // nuevo: un salto así es otro encuadre, y mezclar con el rango
+    // del anterior tardaba varios fotogramas en asentar los colores
+    // (deriva que se veía como hervor). En el zoom normal la escala
+    // cambia unas decenas de por ciento por fotograma, muy por
+    // debajo de este umbral.
+    constexpr double COLOR_RANGE_RESET_SCALE_RATIO = 1000.0;
+
     // Único llamador de generateMandelbrot en todo el proceso: el
     // hilo de fondo (ver FractalWorker en main.cpp), siempre de a
     // un fotograma por vez, nunca dos al mismo tiempo — la única
@@ -106,7 +115,10 @@ namespace
     // suavizar.
     void updateColorRange(double scale, double rawMin, double rawMax, double& outMin, double& outMax)
     {
-        const bool isNewTarget = scale > lastColorRangeScale;
+        const bool scaleJumped =
+            lastColorRangeScale > 0.0 &&
+            std::abs(std::log(scale / lastColorRangeScale)) > std::log(COLOR_RANGE_RESET_SCALE_RATIO);
+        const bool isNewTarget = scale > lastColorRangeScale || scaleJumped;
         const bool hasValidRawRange = rawMax > rawMin;
 
         if (hasValidRawRange)

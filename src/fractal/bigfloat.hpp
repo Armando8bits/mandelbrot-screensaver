@@ -22,9 +22,10 @@
 // decimales) de precisión — muy por encima de cualquier zoom que
 // esta aplicación vaya a alcanzar en una sesión real.
 //
-// Solo implementa lo que hace falta para iterar z = z² + c: suma,
-// resta, multiplicación y conversión a/desde double y DoubleDouble.
-// No hay división ni parseo de texto porque no se necesitan acá.
+// Implementa suma, resta, multiplicación, división (recíproco por
+// Newton, ver reciprocal()) y conversión a/desde double y
+// DoubleDouble: lo necesario para iterar z = z² + c y para refinar
+// núcleos de minicopias por Newton. No hay parseo de texto.
 // --------------------------------------------------------------
 
 class BigFloat

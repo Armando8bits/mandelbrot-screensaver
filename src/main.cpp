@@ -48,7 +48,11 @@ namespace
     // fases finales, dando la falsa sensación de que el zoom
     // había "terminado" en vez de seguir revelando detalle.
     constexpr double ITERATIONS_PER_OCTAVE = 90.0;
-    constexpr int MAX_ITERATIONS_CAP = 6000;
+    // Techo de iteraciones. Con 6000 el detalle se cortaba hacia
+    // 1e-24 (a 1e-25 cambiaba ~3% de los píxeles frente a 30000). El
+    // coste extra solo aparece en encuadres más profundos que 1e-22;
+    // por debajo, maxIterations sigue la fórmula normal.
+    constexpr int MAX_ITERATIONS_CAP = 30000;
 
     // maxIterations cambia en pasos fijos de esta cantidad, no en
     // cada fotograma. Si cambiara en cada fotograma, los píxeles

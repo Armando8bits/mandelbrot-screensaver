@@ -50,34 +50,15 @@ namespace
         uniform float uBlend;
         uniform float uZoomFactor;
 
-        // Promedio 3x3 mezclado al 50% con el píxel sin difuminar:
-        // el color por iteraciones puede cambiar bruscamente entre
-        // píxeles vecinos cerca del borde del fractal (es una zona
-        // caóticamente sensible por naturaleza), lo que se veía
-        // como puntos sueltos de colores distintos en vez de una
-        // forma reconocible. Mezclar en vez de reemplazar del todo
-        // amortigua esos saltos sin comerse el contorno de las
-        // estructuras (un promedio 3x3 completo difuminaba también
-        // los bordes nítidos, no solo el ruido de color). No toca
-        // el cálculo del fractal, solo el resultado en pantalla.
+        // Muestra nítida, sin desenfoque. Antes se mezclaba al 50%
+        // con un promedio 3x3 para amortiguar el ruido de color en
+        // el borde, pero eso suavizaba toda la imagen, incluidos los
+        // contornos finos. El ruido de normales ya se limpia en
+        // colorizeBuffer (blurNormal), y el resto del detalle debe
+        // verse tal cual lo calcula el fractal.
         vec4 blurredSample(sampler2D tex, vec2 uv)
         {
-            vec2 texel = 1.0 / vec2(textureSize(tex, 0));
-
-            vec4 sharp = texture(tex, uv);
-            vec4 sum = vec4(0.0);
-
-            for (int oy = -1; oy <= 1; ++oy)
-            {
-                for (int ox = -1; ox <= 1; ++ox)
-                {
-                    sum += texture(tex, uv + vec2(float(ox), float(oy)) * texel);
-                }
-            }
-
-            vec4 blurred = sum / 9.0;
-
-            return mix(sharp, blurred, 0.5);
+            return texture(tex, uv);
         }
 
         // Acerca digitalmente hacia el centro: recorta una región

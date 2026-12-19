@@ -107,13 +107,13 @@ namespace
     // a la corrección automática de renderScale margen real para
     // bajar lo suficiente en esos tramos puntuales y volver a subir
     // en cuanto la zona se vuelve más liviana.
-    constexpr double MIN_RENDER_SCALE = 0.1;
+    constexpr double MIN_RENDER_SCALE = 0.35;
 
     // Por debajo de este renderScale se desactiva el supersampleo
     // de los bordes (ver allowSupersampling en mandelbrot.hpp):
     // es el gasto más caro, y en los momentos donde ya hace falta
     // bajar tanto la resolución no vale la pena pagarlo también.
-    constexpr double SUPERSAMPLING_MIN_RENDER_SCALE = 0.5;
+    constexpr double SUPERSAMPLING_MIN_RENDER_SCALE = 0.4;
 
     // --------------------------------------------------------
     // Detección de zonas planas
@@ -267,7 +267,7 @@ namespace
     // seguir dando sensación de movimiento continuo. Este techo
     // evita que un atraso extremo se vea como una mancha
     // borrosa sin límite.
-    constexpr double MAX_DIGITAL_ZOOM_FACTOR = 4.0;
+    constexpr double MAX_DIGITAL_ZOOM_FACTOR = 2.5;
 
     // El zoom digital de arriba disimula el atraso, pero cuanto más
     // cerca está zoomFactor de MAX_DIGITAL_ZOOM_FACTOR, más se nota
@@ -1319,7 +1319,7 @@ int main(int argc, char** argv)
             }
             else if (frame.computeSeconds < TARGET_FRAME_SECONDS * 0.5)
             {
-                renderScale = std::min(1.0, renderScale * 1.03);
+                renderScale = std::min(1.0, renderScale * 1.10);
             }
 
             lastInterestingFraction = frame.result.interestingFraction;

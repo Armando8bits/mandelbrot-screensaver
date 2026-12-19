@@ -123,7 +123,7 @@ constexpr auto& ACTIVE_PALETTE_STOPS = PALETTE_DEEP_OCEAN;
 // ve igual de brillante en la vista panorámica (maxIterations
 // chico) que en el fondo de un zoom profundo (maxIterations
 // enorme).
-constexpr double BRIGHTNESS_RAMP_ITERATIONS = 12.0;
+constexpr double BRIGHTNESS_RAMP_ITERATIONS = 6.0;
 
 // Vueltas completas de la paleta a lo largo del rango de
 // iteraciones que de verdad aparece entre los píxeles "de borde"
@@ -137,7 +137,7 @@ constexpr double BRIGHTNESS_RAMP_ITERATIONS = 12.0;
 // Normalizar al rango real de cada fotograma evita eso: siempre se
 // usa la paleta completa, sin importar qué tan profundo esté el
 // zoom.
-constexpr double HUE_CYCLES_PER_FRAME = 2.5;
+constexpr double HUE_CYCLES_PER_FRAME = 3.0;
 
 // Interpola linealmente entre los dos stops de ACTIVE_PALETTE_STOPS
 // más cercanos a cyclePhase, donde cyclePhase = 0 es el primer

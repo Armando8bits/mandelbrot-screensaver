@@ -1734,7 +1734,7 @@ namespace
     // interior del conjunto).
     constexpr double LIGHT_RE = -0.70710678118654752440; // cos(135°)
     constexpr double LIGHT_IM = 0.70710678118654752440;  // sin(135°)
-    constexpr double LIGHT_AMBIENT = 1.5;
+    constexpr double LIGHT_AMBIENT = 1.0;
 
     // El vector normal de un solo píxel (z/D en ese punto exacto)
     // es extremadamente sensible: la dinámica caótica cerca del
@@ -1824,13 +1824,34 @@ namespace
 
             const double diffuse = normal.re * LIGHT_RE + normal.im * LIGHT_IM;
 
-            const double lighting = std::clamp(
+            const double rawLighting = std::clamp(
                 (diffuse + LIGHT_AMBIENT) / (1.0 + LIGHT_AMBIENT), 0.0, 1.0
             );
 
-            pixels[base + 0] = static_cast<uint8_t>(color.r * lighting);
-            pixels[base + 1] = static_cast<uint8_t>(color.g * lighting);
-            pixels[base + 2] = static_cast<uint8_t>(color.b * lighting);
+            // Curva suave de brillo: mezcla lineal con la raíz
+            // cuadrada, que aclara medios tonos y sombras sin tocar
+            // los extremos (0 sigue en negro, 1 sigue en 1). Solo dos
+            // operaciones por píxel, sin pow() costoso.
+            const double lighting = 0.5 * rawLighting + 0.5 * std::sqrt(rawLighting);
+
+            // Dithering: sumamos un ruido de ±0.5 LSB antes de
+            // redondear a 8 bits. Sin esto, los degradados suaves se
+            // ven como escalones de color (bandas). El ruido sale de
+            // un hash del índice del píxel, así que es fijo de un
+            // fotograma al otro (no parpadea en las zonas quietas).
+            const uint32_t hash = static_cast<uint32_t>(i) * 2654435761u;
+            const double dither = static_cast<double>(hash >> 8) / 16777216.0 - 0.5;
+
+            const auto toByte = [dither](double channel) -> uint8_t
+            {
+                return static_cast<uint8_t>(
+                    std::clamp(std::floor(channel + dither + 0.5), 0.0, 255.0)
+                );
+            };
+
+            pixels[base + 0] = toByte(color.r * lighting);
+            pixels[base + 1] = toByte(color.g * lighting);
+            pixels[base + 2] = toByte(color.b * lighting);
         }
     }
 

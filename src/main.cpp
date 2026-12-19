@@ -244,11 +244,14 @@ namespace
     // encontrado para seguir pareciendo un lugar razonable hacia
     // el cual continuar el mismo zoom, en vez de un punto ajeno que
     // obligaría a un paneo que no tiene nada que ver con lo que se
-    // veía en pantalla. Valor elegido con margen (no ajustado en
-    // vivo todavía): suficiente para no rechazar núcleos que caen
-    // apenas fuera del cuadro actual, sin llegar a aceptar
-    // cualquier cosa.
-    constexpr double NUCLEUS_MAX_VISIBLE_DISTANCE_FACTOR = 50.0;
+    // veía en pantalla. El cuadro mide ±scale en vertical y
+    // ±scale·1.78 en horizontal, así que 2.0 acepta núcleos que
+    // caen apenas fuera del cuadro. Con 50.0 (valor anterior) se
+    // aceptaban núcleos a ~8 cuadros de distancia: al empezar, el
+    // objetivo panorámico (umbral 0.1) buscaba un núcleo y la cámara
+    // hacía un paneo brusco fuera de pantalla, donde el detector de
+    // zona aburrida disparaba.
+    constexpr double NUCLEUS_MAX_VISIBLE_DISTANCE_FACTOR = 2.0;
 
     // Cuánto más profundo (en factor del tamaño natural del
     // componente recién encontrado — ver NucleusSearchResult::

@@ -118,6 +118,17 @@ namespace
     // en cuanto la zona se vuelve más liviana.
     constexpr double MIN_RENDER_SCALE = 0.1;
 
+    // Estabilidad de renderScale: cada cambio de resolución mueve la
+    // rejilla de muestreo y los píxeles cerca del borde cambian de
+    // color (el "hervor"). Por eso renderScale no reacciona a cada
+    // fotograma: baja tras varios fotogramas seguidos por encima del
+    // presupuesto (o de inmediato si uno se pasa del doble), y sube
+    // solo tras un tramo sostenido por debajo de la mitad. Los
+    // fotogramas intermedios no lo cambian.
+    constexpr int RENDER_SCALE_DOWN_HOLD_FRAMES = 3;
+    constexpr int RENDER_SCALE_UP_HOLD_FRAMES = 15;
+    constexpr double RENDER_SCALE_UP_STEP = 1.03;
+
     // Por debajo de este renderScale se desactiva el supersampleo
     // de los bordes (ver allowSupersampling en mandelbrot.hpp):
     // es el gasto más caro, y en los momentos donde ya hace falta
@@ -899,6 +910,8 @@ int main(int argc, char** argv)
     double lastTime = glfwGetTime();
 
     double renderScale = 1.0;
+    int overBudgetFrames = 0;
+    int underBudgetFrames = 0;
     double boringSeconds = 0.0;
     double zoomBoost = 1.0;
     double targetElapsedSeconds = 0.0;
@@ -1322,14 +1335,34 @@ int main(int argc, char** argv)
                 const double correction =
                     std::sqrt(TARGET_FRAME_SECONDS / frame.computeSeconds);
 
-                renderScale = std::max(
-                    MIN_RENDER_SCALE,
-                    renderScale * std::min(0.9, correction)
-                );
+                underBudgetFrames = 0;
+                ++overBudgetFrames;
+
+                if (frame.computeSeconds > 2.0 * TARGET_FRAME_SECONDS ||
+                    overBudgetFrames >= RENDER_SCALE_DOWN_HOLD_FRAMES)
+                {
+                    overBudgetFrames = 0;
+
+                    renderScale = std::max(
+                        MIN_RENDER_SCALE,
+                        renderScale * std::min(0.9, correction)
+                    );
+                }
             }
             else if (frame.computeSeconds < TARGET_FRAME_SECONDS * 0.5)
             {
-                renderScale = std::min(1.0, renderScale * 1.03);
+                overBudgetFrames = 0;
+
+                if (++underBudgetFrames >= RENDER_SCALE_UP_HOLD_FRAMES)
+                {
+                    underBudgetFrames = 0;
+                    renderScale = std::min(1.0, renderScale * RENDER_SCALE_UP_STEP);
+                }
+            }
+            else
+            {
+                overBudgetFrames = 0;
+                underBudgetFrames = 0;
             }
 
             lastInterestingFraction = frame.result.interestingFraction;

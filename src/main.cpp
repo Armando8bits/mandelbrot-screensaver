@@ -50,13 +50,24 @@ namespace
     // fases finales, dando la falsa sensación de que el zoom
     // había "terminado" en vez de seguir revelando detalle.
     constexpr double ITERATIONS_PER_OCTAVE = 90.0;
-    // Techo de iteraciones. Con 6000 la fórmula de abajo llegaba al
-    // techo en scale ~8.7e-20 y desde ahí el detalle se cortaba (a
-    // 1e-25 cambiaba ~3% de los píxeles frente a 30000). Con 30000 el
-    // techo recién se alcanza en scale ~1e-99; hasta entonces
-    // maxIterations sigue la fórmula, así que el coste extra solo
-    // aparece en encuadres más profundos que ~1e-19.
-    constexpr int MAX_ITERATIONS_CAP = 30000;
+    // Techo de iteraciones. La fórmula por profundidad lo alcanza
+    // recién en scale ~1e-99, pero los pisos de abajo (por el escape
+    // más temprano del cuadro y por el período de la minicopia hacia
+    // la que se va) piden más cerca de una minicopia: al final de la
+    // cadena EJS, ~21000. El techo solo acota el peor caso.
+    constexpr int MAX_ITERATIONS_CAP = 120000;
+
+    // Piso de maxIterations: este múltiplo del escape más temprano del
+    // último cuadro (ver MandelbrotResult::minEscapeIteration). Medido
+    // en la cadena EJS: con 3x, de 0.4% a ~1% de píxeles negros de más;
+    // con la fórmula sola, hasta 96%.
+    constexpr double ITERATIONS_PER_MIN_ESCAPE = 3.0;
+
+    // Piso de maxIterations al ir hacia una minicopia de período p: los
+    // píxeles de alrededor dan del orden de decenas de vueltas al ciclo
+    // antes de escapar. Medido en la de período 1312 de EJS: con 16·p
+    // (21000) queda 0.4% de negro de más; con 4·p, 96%.
+    constexpr int ITERATIONS_PER_MINIBROT_PERIOD = 16;
 
     // maxIterations cambia en pasos fijos de esta cantidad, no en
     // cada fotograma. Si cambiara en cada fotograma, los píxeles
@@ -227,62 +238,74 @@ namespace
     constexpr double WAYPOINT_TRANSITION_DURATION_SECONDS = 2.0;
 
     // --------------------------------------------------------
-    // Extensión dinámica de la cadena ("zoom infinito")
+    // Zoom infinito: de la minicopia al conjunto entero
     //
-    // Cuando la cadena PUBLICADA de un objetivo se agota, en vez de
-    // resetear siempre a un objetivo nuevo (un corte visible: la
-    // cámara vuelve de golpe a START_SCALE), primero se intenta
-    // encontrar el núcleo exacto de la minicopia embebida más
-    // cercana al punto que se está mostrando (ver findNearbyNucleus
-    // en mandelbrot.cpp/.hpp — validado contra núcleos conocidos en
-    // el scratchpad antes de conectarlo acá). Si se encuentra uno
-    // creíble, se lo trata como un eslabón MÁS de la cadena —
-    // reutiliza el mismo mecanismo de interpolación gradual que ya
-    // usan los eslabones publicados (waypointBlend más abajo), así
-    // que no hace falta ningún crossfade nuevo: el zoom sigue
-    // "cayendo" hacia adentro de la nueva estructura en vez de
-    // cortar a otra parte. Esto puede repetirse indefinidamente
-    // (cada minicopia contiene copias más chicas todavía), y solo
-    // cae al reset completo cuando la búsqueda no encuentra nada
-    // creíble cerca.
+    // Al final de la cadena publicada de un objetivo, en vez de
+    // volver de golpe a START_SCALE, se busca la minicopia ("isla")
+    // dominante del cuadro final (findMinibrotInView), se acerca la
+    // cámara hasta tenerla entera en pantalla, y ahí se cambia a las
+    // coordenadas del conjunto entero: una minicopia profunda es el
+    // conjunto entero escalado |S| y girado arg(S) (S es su tamaño
+    // complejo), así que la forma es la misma y el zoom sigue sin
+    // corte hacia el objetivo siguiente, con la vista girada arg(S)
+    // para que nada rote en pantalla.
+    //
+    // Dos diferencias, medidas con el renderizador real en las
+    // minicopias de Seahorse, EJS y Lightning:
+    // - Iteraciones: n iteraciones del conjunto entero equivalen a
+    //   ~n·período en la minicopia. Calculada con 16·período, la
+    //   minicopia muestra lo que el conjunto entero con 16: si el
+    //   entero arrancara con las ~225 de la fórmula por profundidad,
+    //   el color cambiaría de golpe (la normalización por cuadro lo
+    //   oscurece). Arranca con las equivalentes y sube de a poco
+    //   (MINIBROT_SWAP_ITERATION_GROWTH_PER_SECOND): la imagen se
+    //   va afinando en vez de saltar.
+    // - El halo: alrededor de la minicopia hay anillos de filamentos
+    //   de los niveles de afuera, que el conjunto entero no tiene
+    //   (~2-3% de los píxeles cambian de interior a exterior, y el
+    //   color del exterior es otro). Se disuelve con un crossfade
+    //   más largo que el de los reinicios
+    //   (MINIBROT_SWAP_FADE_SECONDS).
+    //
+    // Por qué no seguir bajando de minicopia en minicopia: medido
+    // alrededor de la de período 1312, las siguientes tienen ~4 veces
+    // el período (5267-5377) y hacen falta ~16 iteraciones por unidad
+    // de período: a las dos o tres bajadas cada cuadro tardaría
+    // decenas de segundos. Con el cambio al conjunto entero la
+    // profundidad (y el costo) queda acotada por la del objetivo más
+    // profundo, y el zoom no termina nunca.
     // --------------------------------------------------------
 
-    // Qué tan lejos (en múltiplos del scale actual, que es
-    // aproximadamente el radio visible) puede estar un núcleo
-    // encontrado para seguir pareciendo un lugar razonable hacia
-    // el cual continuar el mismo zoom, en vez de un punto ajeno que
-    // obligaría a un paneo que no tiene nada que ver con lo que se
-    // veía en pantalla. El cuadro mide ±scale en vertical y
-    // ±scale·1.78 en horizontal, así que 2.0 acepta núcleos que
-    // caen apenas fuera del cuadro. Con 50.0 (valor anterior) se
-    // aceptaban núcleos a ~8 cuadros de distancia: al empezar, el
-    // objetivo panorámico (umbral 0.1) buscaba un núcleo y la cámara
-    // hacía un paneo brusco fuera de pantalla, donde el detector de
-    // zona aburrida disparaba.
-    constexpr double NUCLEUS_MAX_VISIBLE_DISTANCE_FACTOR = 2.0;
+    // Escala (en unidades de |S|) a la que se hace el cambio: la
+    // minicopia entera en pantalla, con margen.
+    constexpr double MINIBROT_SWAP_SCALE = 1.6;
 
-    // Cuánto más profundo (en factor del tamaño natural del
-    // componente recién encontrado — ver NucleusSearchResult::
-    // sizeEstimate en mandelbrot.hpp, el radio en el plano c de esa
-    // minicopia — no del scale actual, que no tiene relación con
-    // el tamaño de ESA minicopia en particular) se sigue zoomeando
-    // antes de buscar el siguiente núcleo. Comparable al salto
-    // típico entre eslabones publicados consecutivos (~10-16x cada
-    // uno en la cadena EJS, medido desde START_SCALE). Elegido más
-    // generoso (1000x) porque acá no hay un "próximo eslabón ya
-    // confirmado" al que caer si esta minicopia se queda sin margen
-    // antes de tiempo.
-    constexpr double DYNAMIC_WAYPOINT_DEPTH_FACTOR = 1e-3;
+    // Centro de la vista al hacer el cambio, en coordenadas del
+    // conjunto entero (el medio de su caja: va de -2 a 0.47).
+    constexpr double MINIBROT_FRAME_CENTER_REAL = -0.75;
 
-    // Cuánto antes del umbral de profundidad (en factor de scale) se
-    // lanza la búsqueda del próximo núcleo (ver NucleusSearch). Con el
-    // zoom a velocidad normal (x2.46 por segundo, ver
-    // ZOOM_SPEED_PER_SECOND), 16x son ~3 s de ventaja, de sobra para
-    // los ~0.1-0.6 s que tarda la búsqueda con los objetivos actuales.
-    // El resultado no depende de scale (solo del centro, que para
-    // entonces ya está quieto), así que lanzarla antes no cambia lo
-    // que encuentra.
-    constexpr double NUCLEUS_SEARCH_LEAD_FACTOR = 16.0;
+    // Período máximo que se busca (cada iteración del barrido cuesta
+    // unos microsegundos en BigFloat).
+    constexpr int MINIBROT_SEARCH_MAX_PERIOD = 100000;
+
+    // Si al llegar al final de la cadena la búsqueda todavía no
+    // terminó, el zoom sigue hacia el último eslabón hasta esta
+    // fracción de su umbral; si para entonces no hay resultado, se
+    // pasa al objetivo siguiente como antes (con crossfade).
+    constexpr double MINIBROT_WAIT_SCALE_FACTOR = 0.1;
+
+    // Crossfade del cambio (ver "El halo" más arriba).
+    constexpr double MINIBROT_SWAP_FADE_SECONDS = 1.5;
+
+    // Después del cambio, el techo de maxIterations arranca en las
+    // iteraciones equivalentes del último cuadro de la minicopia y se
+    // multiplica por esto cada segundo hasta alcanzar la fórmula por
+    // profundidad (de 16 a ~225 en unos 4 segundos).
+    constexpr double MINIBROT_SWAP_ITERATION_GROWTH_PER_SECOND = 2.0;
+
+    // Mínimo de maxIterations: por debajo, ni la forma del conjunto
+    // entero se reconoce.
+    constexpr int MIN_ITERATIONS = 12;
 
     // --------------------------------------------------------
     // Transición visual entre objetivos
@@ -503,6 +526,15 @@ namespace
         // así saber cuánto "zoom digital" hace falta para disimular
         // la espera (ver zoomFactor en el bucle principal).
         double scale = 0.0;
+
+        // maxIterations con el que se calculó (ver el piso de
+        // iteraciones en el bucle principal).
+        int maxIterations = 0;
+
+        // Generación de coordenadas con que se pidió (ver
+        // frameGeneration en el bucle principal): un fotograma de una
+        // generación anterior está en otro sistema de coordenadas.
+        int generation = 0;
     };
 
     class FractalWorker
@@ -514,8 +546,9 @@ namespace
         }
 
         // Si el hilo está a mitad de un cómputo caro, no espera a
-        // que termine solo: stopRequested_ es la misma bandera que
-        // se pasa como cancelFlag a generateMandelbrot, así que el
+        // que termine solo: además de stopRequested_ pone
+        // cancelCurrent_, la bandera que se pasa como cancelFlag a
+        // generateMandelbrot, así que el
         // cálculo en curso corta casi al instante (ver el chequeo
         // por fila en generateRows) en vez de correr hasta el
         // final. Sin esto, cerrar el screensaver justo en ese
@@ -529,6 +562,7 @@ namespace
             }
 
             stopRequested_.store(true, std::memory_order_relaxed);
+            cancelCurrent_.store(true, std::memory_order_relaxed);
 
             configCv_.notify_one();
             thread_.join();
@@ -539,11 +573,20 @@ namespace
             stop();
         }
 
-        void submit(const MandelbrotConfig& config)
+        void submit(const MandelbrotConfig& config, int generation)
         {
             {
                 std::lock_guard<std::mutex> lock(configMutex_);
                 pendingConfig_ = config;
+                pendingGeneration_ = generation;
+
+                // El cuadro en curso es de coordenadas viejas (ver
+                // FractalFrame::generation): se corta en vez de esperarlo,
+                // que en una minicopia profunda puede tardar segundos.
+                if (generation != runningGeneration_)
+                {
+                    cancelCurrent_.store(true, std::memory_order_relaxed);
+                }
                 hasPendingConfig_ = true;
             }
 
@@ -572,6 +615,7 @@ namespace
             while (!stopRequested_.load(std::memory_order_relaxed))
             {
                 MandelbrotConfig config;
+                int generation = 0;
 
                 {
                     std::unique_lock<std::mutex> lock(configMutex_);
@@ -588,6 +632,9 @@ namespace
                     }
 
                     config = pendingConfig_;
+                    generation = pendingGeneration_;
+                    runningGeneration_ = generation;
+                    cancelCurrent_.store(false, std::memory_order_relaxed);
                     hasPendingConfig_ = false;
                 }
 
@@ -602,7 +649,7 @@ namespace
                 try
                 {
                     const double start = glfwGetTime();
-                    MandelbrotResult result = generateMandelbrot(config, &stopRequested_);
+                    MandelbrotResult result = generateMandelbrot(config, &cancelCurrent_);
                     const double elapsed = glfwGetTime() - start;
 
                     if (stopRequested_.load(std::memory_order_relaxed))
@@ -614,6 +661,13 @@ namespace
                         return;
                     }
 
+                    if (cancelCurrent_.load(std::memory_order_relaxed))
+                    {
+                        // Cortado por una generación nueva (ver submit):
+                        // incompleto, y de todos modos ya no sirve.
+                        continue;
+                    }
+
                     std::lock_guard<std::mutex> lock(resultMutex_);
 
                     latestFrame_ = FractalFrame
@@ -622,7 +676,9 @@ namespace
                         config.width,
                         config.height,
                         elapsed,
-                        config.scale
+                        config.scale,
+                        config.maxIterations,
+                        generation
                     };
 
                     hasResult_ = true;
@@ -643,6 +699,14 @@ namespace
         std::mutex configMutex_;
         std::condition_variable configCv_;
         MandelbrotConfig pendingConfig_{};
+        int pendingGeneration_ = 0;
+
+        // Generación del cuadro en curso; protegida por configMutex_.
+        int runningGeneration_ = 0;
+
+        // cancelFlag del cuadro en curso: lo ponen stop() y submit()
+        // con una generación nueva.
+        std::atomic<bool> cancelCurrent_{false};
         bool hasPendingConfig_ = false;
         std::atomic<bool> stopRequested_{false};
 
@@ -652,65 +716,54 @@ namespace
     };
 
     // --------------------------------------------------------
-    // Búsqueda de núcleos en segundo plano
+    // Búsqueda de la minicopia en segundo plano
     //
-    // findNearbyNucleus trabaja en BigFloat y tarda ~0.1-0.6 s con
-    // los períodos de los objetivos actuales (medido: período 2624,
-    // 0.6 s), contra ~5 ms de la versión DoubleDouble anterior; el
-    // costo crece con el período, y el período crece con la
-    // profundidad. En el hilo principal eso congelaba la imagen cada
-    // vez que se buscaba un núcleo. Acá corre en un hilo propio (uno
-    // por búsqueda: hay una cada varios segundos como mucho). Ver
-    // NUCLEUS_SEARCH_LEAD_FACTOR para cuándo se lanza.
+    // findMinibrotInView trabaja en BigFloat y tarda ~0.1-0.4 s con
+    // los objetivos actuales (más con períodos más altos). En el hilo
+    // principal eso congelaba la imagen. Corre en un hilo propio, uno
+    // por objetivo: se lanza apenas empieza el objetivo, desde su
+    // último eslabón publicado (que ya se conoce), así que el
+    // resultado está listo mucho antes de llegar al final de la
+    // cadena.
     // --------------------------------------------------------
-    struct NucleusSearchOutcome
+    struct MinibrotSearchOutcome
     {
-        NucleusSearchResult result;
+        MinibrotSearchResult result;
         double seconds;
     };
 
-    class NucleusSearch
+    class MinibrotSearch
     {
     public:
-        NucleusSearch() = default;
-        NucleusSearch(const NucleusSearch&) = delete;
-        NucleusSearch& operator=(const NucleusSearch&) = delete;
+        MinibrotSearch() = default;
+        MinibrotSearch(const MinibrotSearch&) = delete;
+        MinibrotSearch& operator=(const MinibrotSearch&) = delete;
 
-        ~NucleusSearch()
+        ~MinibrotSearch()
         {
             cancel();
         }
 
-        // Hay una búsqueda lanzada desde (x, y) cuyo resultado todavía
-        // no se tomó (en curso o ya terminada). Una lanzada desde otro
-        // centro no cuenta: su resultado ya no describe lo que se ve.
-        bool pendingFrom(const BigFloat& x, const BigFloat& y) const
-        {
-            return future_.valid() && originX_ == x && originY_ == y;
-        }
-
-        // Lanza una búsqueda desde (x, y), cancelando la anterior si
-        // la hubiera. x e y se copian: el hilo no comparte nada con
-        // el bucle principal salvo cancelFlag_.
-        void start(const BigFloat& x, const BigFloat& y, int maxScanIterations)
+        // Lanza una búsqueda, cancelando la anterior si la hubiera. Los
+        // argumentos se copian: el hilo no comparte nada con el bucle
+        // principal salvo cancelFlag_.
+        void start(const BigFloat& x, const BigFloat& y, double radius, int maxPeriod)
         {
             cancel();
             cancelFlag_.store(false, std::memory_order_relaxed);
-            originX_ = x;
-            originY_ = y;
 
-            future_ = std::async(std::launch::async, [this, x, y, maxScanIterations]
+            future_ = std::async(std::launch::async, [this, x, y, radius, maxPeriod]
             {
                 const auto t0 = std::chrono::steady_clock::now();
-                NucleusSearchResult result = findNearbyNucleus(x, y, maxScanIterations, &cancelFlag_);
+                MinibrotSearchResult result = findMinibrotInView(x, y, radius, maxPeriod, &cancelFlag_);
                 const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - t0;
-                return NucleusSearchOutcome{std::move(result), elapsed.count()};
+                return MinibrotSearchOutcome{std::move(result), elapsed.count()};
             });
         }
 
         // Si la búsqueda ya terminó, deja el resultado en out y
-        // devuelve true (pending() pasa a false). No bloquea.
-        bool tryTakeResult(NucleusSearchOutcome& out)
+        // devuelve true (una sola vez por búsqueda). No bloquea.
+        bool tryTakeResult(MinibrotSearchOutcome& out)
         {
             if (!future_.valid() ||
                 future_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
@@ -724,8 +777,8 @@ namespace
             }
             catch (const std::exception& e)
             {
-                logError(std::string("NucleusSearch: ") + e.what());
-                out = NucleusSearchOutcome{NucleusSearchResult{false, BigFloat(), BigFloat(), 0, 0.0}, 0.0};
+                logError(std::string("MinibrotSearch: ") + e.what());
+                out = MinibrotSearchOutcome{MinibrotSearchResult{false, BigFloat(), BigFloat(), 0, 0.0, 0.0}, 0.0};
             }
 
             return true;
@@ -733,23 +786,21 @@ namespace
 
         // Descarta la búsqueda pendiente, si hay. Espera a que el hilo
         // termine, pero eso tarda una iteración BigFloat
-        // (microsegundos): findNearbyNucleus revisa cancelFlag_ en
-        // cada iteración de la órbita.
+        // (microsegundos): findMinibrotInView revisa cancelFlag_ en
+        // cada iteración.
         void cancel()
         {
             if (future_.valid())
             {
                 cancelFlag_.store(true, std::memory_order_relaxed);
                 future_.wait();
-                future_ = std::future<NucleusSearchOutcome>();
+                future_ = std::future<MinibrotSearchOutcome>();
             }
         }
 
     private:
         std::atomic<bool> cancelFlag_{false};
-        std::future<NucleusSearchOutcome> future_;
-        BigFloat originX_{};
-        BigFloat originY_{};
+        std::future<MinibrotSearchOutcome> future_;
     };
 
     // Algunos sistemas reposicionan el cursor más de una vez al
@@ -1029,6 +1080,32 @@ int main(int argc, char** argv)
 
     size_t visitPosition = 0;
 
+    // Pasa al objetivo siguiente del orden de visita (rebarajando al
+    // terminar una vuelta) sin repetir el actual: Seahorse y EJS
+    // tienen varias entradas cada uno, y con el zoom continuo entre
+    // minicopias repetir el mismo objetivo es recorrer dos veces el
+    // mismo camino.
+    const auto advanceTarget = [&]
+    {
+        const size_t current = visitOrder[visitPosition];
+
+        for (size_t attempt = 0; attempt < visitOrder.size(); ++attempt)
+        {
+            ++visitPosition;
+
+            if (visitPosition >= visitOrder.size())
+            {
+                visitPosition = 0;
+                std::shuffle(visitOrder.begin(), visitOrder.end(), rng);
+            }
+
+            if (visitOrder[visitPosition] != current)
+            {
+                break;
+            }
+        }
+    };
+
     double lastTime = glfwGetTime();
 
     double renderScale = 1.0;
@@ -1045,6 +1122,17 @@ int main(int argc, char** argv)
 
     bool transitionActive = false;
     double transitionElapsed = 0.0;
+
+    // Duración del crossfade en curso: TRANSITION_DURATION_SECONDS en
+    // los reinicios, MINIBROT_SWAP_FADE_SECONDS en los cambios de
+    // minicopia.
+    double transitionDuration = TRANSITION_DURATION_SECONDS;
+
+    // lastFrameScale de la imagen congelada para el crossfade, si
+    // tiene que seguir acercándose con la cámara (cambio de
+    // minicopia); 0 = quieta (reinicios). Ver previousZoomFactor en
+    // Renderer::render.
+    double transitionFrameScale = 0.0;
 
     // --------------------------------------------------------
     // Primer fotograma: se calcula de forma síncrona antes de
@@ -1100,28 +1188,71 @@ int main(int argc, char** argv)
     BigFloat waypointTransitionFromX = displayedCenterX;
     BigFloat waypointTransitionFromY = displayedCenterY;
 
-    // Waypoint dinámico ("zoom infinito", ver más arriba): activo
-    // cuando la cadena publicada del objetivo actual ya se agotó
-    // pero se encontró un núcleo cercano creíble hacia el cual
-    // seguir zoomeando en vez de resetear. Reemplaza al último
-    // eslabón publicado como destino de waypointBlend mientras esté
-    // activo.
-    bool dynamicWaypointActive = false;
-    BigFloat dynamicWaypointX{};
-    BigFloat dynamicWaypointY{};
-    double dynamicWaypointThreshold = 0.0;
+    // scale al empezar la transición de centro en curso (ver
+    // waypointBlend más abajo).
+    double waypointTransitionStartScale = START_SCALE;
 
     // Arranca "completa" (sin transición pendiente): el primer
     // fotograma ya debe mostrar el eslabón 0 directamente, no
     // interpolar hacia él.
     double waypointTransitionElapsed = WAYPOINT_TRANSITION_DURATION_SECONDS;
 
+    // Giro de la vista (MandelbrotConfig::rotation): se acumula en
+    // cada cambio de una minicopia al conjunto entero.
+    double viewRotation = 0.0;
+
+    // log10 de la magnificación ya recorrida en minicopias anteriores
+    // (1/|S| por cada cambio): el HUD muestra la magnificación total,
+    // que sigue creciendo aunque scale vuelva a valores chicos.
+    double accumulatedLog10Zoom = 0.0;
+
+    // Minicopia del objetivo actual (ver "Zoom infinito" más arriba).
+    bool minibrotSearchDone = false;
+    MinibrotSearchResult minibrot{false, BigFloat(), BigFloat(), 0, 0.0, 0.0};
+
+    // Activo desde que el centro empezó a ir hacia la minicopia.
+    bool minibrotApproachActive = false;
+    BigFloat minibrotFrameX{};
+    BigFloat minibrotFrameY{};
+
+    // Piso de maxIterations por el escape más temprano de los cuadros
+    // recibidos (ver ITERATIONS_PER_MIN_ESCAPE). Solo sube dentro de un
+    // objetivo; se reinicia al cambiar de objetivo.
+    int iterationFloor = 0;
+
+    // Se incrementa en cada cambio de objetivo o de minicopia: los
+    // fotogramas pedidos antes quedan en coordenadas viejas (ver
+    // FractalFrame::generation).
+    int frameGeneration = 0;
+
+    // maxIterations del último fotograma mostrado, y techo de
+    // iteraciones después de un cambio de minicopia (0 = sin techo;
+    // ver MINIBROT_SWAP_ITERATION_GROWTH_PER_SECOND).
+    int lastFrameMaxIterations = BASE_ITERATIONS;
+    double iterationCeiling = 0.0;
+
     FractalWorker worker;
     worker.start();
 
     // Declarada después de worker, así que se destruye antes: su
     // destructor cancela una búsqueda en curso y espera al hilo.
-    NucleusSearch nucleusSearch;
+    MinibrotSearch minibrotSearch;
+
+    // Lanza la búsqueda de la minicopia del objetivo actual: desde su
+    // último eslabón publicado, con la bola del tamaño de ese cuadro.
+    const auto startMinibrotSearch = [&]
+    {
+        const Waypoint& last = TARGETS[visitOrder[visitPosition]].chain[WAYPOINT_CHAIN_LENGTH - 1];
+        minibrotSearchDone = false;
+        minibrot = MinibrotSearchResult{false, BigFloat(), BigFloat(), 0, 0.0, 0.0};
+        minibrotApproachActive = false;
+        minibrotSearch.start(
+            BigFloat::fromDoubleDouble(last.x), BigFloat::fromDoubleDouble(last.y),
+            last.threshold, MINIBROT_SEARCH_MAX_PERIOD
+        );
+    };
+
+    startMinibrotSearch();
 
     // --------------------------------------------------------
     // Loop principal
@@ -1174,12 +1305,6 @@ int main(int argc, char** argv)
             TARGETS[visitOrder[visitPosition]]
                 .chain[WAYPOINT_CHAIN_LENGTH - 1].threshold;
 
-        // Si ya hay un waypoint dinámico activo, el límite real de
-        // este objetivo es SU umbral (más profundo que el de la
-        // cadena publicada), no el original.
-        const double effectiveMinScale =
-            dynamicWaypointActive ? dynamicWaypointThreshold : targetMinScale;
-
         const bool isBored = boringSeconds > BORING_TIME_LIMIT_SECONDS;
 
         // std::to_string trunca a 6 decimales fijos -- inutil
@@ -1193,210 +1318,228 @@ int main(int argc, char** argv)
             return std::string(buf);
         };
 
-        const auto startNucleusSearch = [&]
+        // Eslabón activo de la cadena: el más profundo cuyo umbral ya
+        // superamos (ver "Cadena de waypoints por objetivo" más arriba).
+        const auto activeWaypointFor = [&](double currentScale)
         {
-            logError(
-                "[nucleo] buscando desde centro=(" + fmt(displayedCenterX.toDouble())
-                + "," + fmt(displayedCenterY.toDouble()) + ") scale=" + fmt(scale)
-            );
+            const auto& targetChain = TARGETS[visitOrder[visitPosition]].chain;
+            int active = 0;
 
-            nucleusSearch.start(displayedCenterX, displayedCenterY, MAX_ITERATIONS_CAP);
+            for (int i = 0; i < WAYPOINT_CHAIN_LENGTH - 1; ++i)
+            {
+                if (currentScale < targetChain[i].threshold)
+                {
+                    active = i + 1;
+                }
+            }
+
+            return active;
         };
 
-        // Lanzamiento de la búsqueda de núcleo (ver NucleusSearch y
-        // NUCLEUS_SEARCH_LEAD_FACTOR): un poco antes del umbral y solo
-        // con el centro quieto (sin transición de waypoint en curso),
-        // porque la búsqueda parte del centro actual. Si después el
-        // centro cambia, la búsqueda queda vieja (ver pendingFrom) y
-        // este mismo bloque la relanza desde el centro nuevo en
-        // cuanto termina su transición.
-        const bool centerSettled =
-            waypointTransitionElapsed >= WAYPOINT_TRANSITION_DURATION_SECONDS;
-
-        if (!isBored && centerSettled &&
-            scale < effectiveMinScale * NUCLEUS_SEARCH_LEAD_FACTOR &&
-            !nucleusSearch.pendingFrom(displayedCenterX, displayedCenterY))
+        // Arranca una transición de centro desde lo que se ve ahora
+        // (ver waypointBlend más abajo).
+        const auto beginCenterTransition = [&]
         {
-            startNucleusSearch();
-        }
+            waypointTransitionFromX = displayedCenterX;
+            waypointTransitionFromY = displayedCenterY;
+            waypointTransitionElapsed = 0.0;
+            waypointTransitionStartScale = scale;
+        };
 
-        if (scale < effectiveMinScale || isBored)
+        // Resultado de la búsqueda de minicopia (lanzada al empezar el
+        // objetivo; ver startMinibrotSearch).
+        if (!minibrotSearchDone)
         {
-            bool extendedDynamically = false;
+            MinibrotSearchOutcome outcome{};
 
-            // Todavía no hay un resultado para el centro actual (la
-            // búsqueda sigue en curso, o el centro todavía se movía):
-            // el zoom sigue y se decide en un fotograma posterior, en
-            // vez de congelar la imagen esperando.
-            bool waitingForNucleus = false;
-
-            // Una zona aburrida no tiene estructura interesante para
-            // empezar: seguir buscando un núcleo ahí no soluciona
-            // nada, así que solo se intenta extender cuando el
-            // límite alcanzado es el de profundidad.
-            if (!isBored)
+            if (minibrotSearch.tryTakeResult(outcome))
             {
-                NucleusSearchOutcome outcome{};
+                minibrotSearchDone = true;
+                minibrot = outcome.result;
 
-                if (!nucleusSearch.pendingFrom(displayedCenterX, displayedCenterY) ||
-                    !nucleusSearch.tryTakeResult(outcome))
-                {
-                    waitingForNucleus = true;
-                }
-                else if (outcome.result.found)
-                {
-                    const NucleusSearchResult& nucleus = outcome.result;
-
-                    const double dx = (nucleus.x - displayedCenterX).toDouble();
-                    const double dy = (nucleus.y - displayedCenterY).toDouble();
-                    const double distance = std::hypot(dx, dy);
-                    const double maxAllowed = scale * NUCLEUS_MAX_VISIBLE_DISTANCE_FACTOR;
-
-                    if (distance < maxAllowed)
-                    {
-                        dynamicWaypointActive = true;
-                        dynamicWaypointX = nucleus.x;
-                        dynamicWaypointY = nucleus.y;
-
-                        // sizeEstimate es el radio natural (en el
-                        // plano c) del componente recién encontrado
-                        // -- juega el mismo papel que START_SCALE
-                        // para el zoom original, así que el próximo
-                        // umbral se ata a ÉL en vez de al scale
-                        // actual (que no tiene relación con el
-                        // tamaño de ESTA minicopia en particular).
-                        dynamicWaypointThreshold =
-                            nucleus.sizeEstimate * DYNAMIC_WAYPOINT_DEPTH_FACTOR;
-
-                        waypointTransitionFromX = displayedCenterX;
-                        waypointTransitionFromY = displayedCenterY;
-                        waypointTransitionElapsed = 0.0;
-
-                        extendedDynamically = true;
-
-                        logError(
-                            "[nucleo] ACEPTADO periodo=" + std::to_string(nucleus.period)
-                            + " scale=" + fmt(scale)
-                            + " distancia=" + fmt(distance)
-                            + " maxPermitida=" + fmt(maxAllowed)
-                            + " sizeEstimate=" + fmt(nucleus.sizeEstimate)
-                            + " nuevoThreshold=" + fmt(dynamicWaypointThreshold)
-                            + " busqueda=" + fmt(outcome.seconds) + "s"
-                        );
-                    }
-                    else
-                    {
-                        logError(
-                            "[nucleo] RECHAZADO (muy lejos) periodo=" + std::to_string(nucleus.period)
-                            + " scale=" + fmt(scale)
-                            + " distancia=" + fmt(distance)
-                            + " maxPermitida=" + fmt(maxAllowed)
-                            + " busqueda=" + fmt(outcome.seconds) + "s"
-                        );
-                    }
-                }
-                else
+                if (minibrot.found)
                 {
                     logError(
-                        "[nucleo] NO ENCONTRADO scale=" + fmt(scale)
+                        "[minicopia] encontrada periodo=" + std::to_string(minibrot.period)
+                        + " tamano=" + fmt(std::hypot(minibrot.sizeReal, minibrot.sizeImag))
+                        + " giro=" + fmt(std::atan2(minibrot.sizeImag, minibrot.sizeReal) * 57.29577951308232) + "grados"
                         + " busqueda=" + fmt(outcome.seconds) + "s"
                     );
                 }
+                else
+                {
+                    logError("[minicopia] no hay isla en el cuadro final, busqueda=" + fmt(outcome.seconds) + "s");
+                }
+            }
+        }
+
+        // Acercamiento: con la minicopia conocida y el último eslabón
+        // publicado ya activo, el centro pasa a ir hacia el punto de la
+        // minicopia que queda en el medio de la vista al hacer el cambio
+        // (núcleo + S·MINIBROT_FRAME_CENTER_REAL). Está dentro del
+        // cuadro final por construcción (la búsqueda usa su bola).
+        if (minibrot.found && !minibrotApproachActive && !isBored &&
+            activeWaypointFor(scale) == WAYPOINT_CHAIN_LENGTH - 1)
+        {
+            minibrotFrameX = minibrot.x + BigFloat::fromDouble(minibrot.sizeReal * MINIBROT_FRAME_CENTER_REAL);
+            minibrotFrameY = minibrot.y + BigFloat::fromDouble(minibrot.sizeImag * MINIBROT_FRAME_CENTER_REAL);
+            minibrotApproachActive = true;
+            lastActiveWaypoint = WAYPOINT_CHAIN_LENGTH - 1;
+            beginCenterTransition();
+
+            logError("[minicopia] acercamiento desde scale=" + fmt(scale));
+        }
+
+        const double minibrotSize = std::hypot(minibrot.sizeReal, minibrot.sizeImag);
+
+        const bool approachSettled =
+            minibrotApproachActive &&
+            waypointTransitionElapsed >= WAYPOINT_TRANSITION_DURATION_SECONDS;
+
+        if (approachSettled && !isBored && scale <= MINIBROT_SWAP_SCALE * minibrotSize)
+        {
+            // ------------------------------------------------
+            // Cambio al conjunto entero (ver "Zoom infinito" más
+            // arriba): c = N + S·w, así que la vista actual (centro
+            // c, escala s, giro φ) es la del conjunto entero con
+            // centro w = (c - N)/S, escala s/|S| y giro φ - arg(S).
+            // ------------------------------------------------
+            const double sizeNorm = minibrot.sizeReal * minibrot.sizeReal + minibrot.sizeImag * minibrot.sizeImag;
+            const double offsetReal = (displayedCenterX - minibrot.x).toDouble();
+            const double offsetImag = (displayedCenterY - minibrot.y).toDouble();
+            const double wReal = (offsetReal * minibrot.sizeReal + offsetImag * minibrot.sizeImag) / sizeNorm;
+            const double wImag = (offsetImag * minibrot.sizeReal - offsetReal * minibrot.sizeImag) / sizeNorm;
+
+            viewRotation = std::remainder(
+                viewRotation - std::atan2(minibrot.sizeImag, minibrot.sizeReal), 2.0 * 3.14159265358979323846
+            );
+            scale /= minibrotSize;
+            lastFrameScale /= minibrotSize;
+            displayedScale /= minibrotSize;
+            accumulatedLog10Zoom -= std::log10(minibrotSize);
+
+            logError(
+                "[minicopia] cambio al conjunto entero: periodo=" + std::to_string(minibrot.period)
+                + " centro=(" + fmt(wReal) + "," + fmt(wImag) + ") scale=" + fmt(scale)
+                + " giro=" + fmt(viewRotation * 57.29577951308232) + "grados"
+            );
+
+            // La forma es la misma; el crossfade disuelve el halo de
+            // alrededor de la minicopia, que el conjunto entero no
+            // tiene (ver "El halo" más arriba).
+            renderer.beginTransition();
+            transitionActive = true;
+            transitionElapsed = 0.0;
+            transitionDuration = MINIBROT_SWAP_FADE_SECONDS;
+            transitionFrameScale = lastFrameScale;
+            ++frameGeneration;
+
+            advanceTarget();
+
+            // El costo por píxel cae de golpe (el conjunto entero con
+            // pocas iteraciones): sin esto renderScale subiría desde el
+            // mínimo de la zona profunda de a un paso por vez, y la
+            // vista panorámica se vería borrosa varios segundos. Igual
+            // que en los reinicios; si es demasiado, la corrección de
+            // presupuesto lo baja en un fotograma.
+            renderScale = 1.0;
+            boringSeconds = 0.0;
+            zoomBoost = 1.0;
+            targetElapsedSeconds = 0.0;
+            iterationFloor = 0;
+            iterationCeiling = std::max(
+                static_cast<double>(MIN_ITERATIONS),
+                static_cast<double>(lastFrameMaxIterations) / minibrot.period
+            );
+
+            // El zoom sigue desde acá hacia el primer eslabón del
+            // objetivo siguiente, sin corte.
+            displayedCenterX = BigFloat::fromDouble(wReal);
+            displayedCenterY = BigFloat::fromDouble(wImag);
+            lastActiveWaypoint = activeWaypointFor(scale);
+            beginCenterTransition();
+
+            startMinibrotSearch();
+        }
+        else if (isBored ||
+                 (scale < targetMinScale && !minibrotApproachActive &&
+                  (minibrotSearchDone || scale < targetMinScale * MINIBROT_WAIT_SCALE_FACTOR)))
+        {
+            if (isBored)
+            {
+                logError("[minicopia] zona aburrida en scale=" + fmt(scale) + ", objetivo siguiente");
             }
             else
             {
-                // La búsqueda anticipada (si había una) era para este
-                // objetivo, que se abandona.
-                nucleusSearch.cancel();
-                logError("[nucleo] omitido (zona aburrida) scale=" + fmt(scale));
+                logError("[minicopia] sin minicopia al final de la cadena, objetivo siguiente");
             }
 
-            if (!extendedDynamically && !waitingForNucleus)
-            {
-                // Congela la vista actual antes de reemplazarla, para
-                // que el salto a START_SCALE se disuelva en vez de
-                // saltar de golpe (ver "Transición visual entre
-                // objetivos" más arriba).
-                renderer.beginTransition();
-                transitionActive = true;
-                transitionElapsed = 0.0;
+            // Congela la vista actual antes de reemplazarla, para
+            // que el salto a START_SCALE se disuelva en vez de
+            // saltar de golpe (ver "Transición visual entre
+            // objetivos" más arriba).
+            renderer.beginTransition();
+            transitionActive = true;
+            transitionElapsed = 0.0;
+            transitionDuration = TRANSITION_DURATION_SECONDS;
+            transitionFrameScale = 0.0;
+            ++frameGeneration;
 
-                ++visitPosition;
+            advanceTarget();
 
-                if (visitPosition >= visitOrder.size())
-                {
-                    visitPosition = 0;
-                    std::shuffle(visitOrder.begin(), visitOrder.end(), rng);
-                }
+            scale = START_SCALE;
+            renderScale = 1.0;
+            boringSeconds = 0.0;
+            zoomBoost = 1.0;
+            iterationFloor = 0;
+            iterationCeiling = 0.0;
 
-                scale = START_SCALE;
-                renderScale = 1.0;
-                boringSeconds = 0.0;
-                zoomBoost = 1.0;
-                dynamicWaypointActive = false;
+            // Evita un zoomFactor sin sentido comparando el scale
+            // profundo del objetivo anterior contra el START_SCALE
+            // recién reiniciado (ver zoomFactor más abajo). Este
+            // salto sí es instantáneo a propósito: ya tiene su
+            // propio crossfade (transitionBlend), así que no hace
+            // falta disimularlo también.
+            lastFrameScale = scale;
+            displayedScale = scale;
+            targetElapsedSeconds = 0.0;
 
-                // Evita un zoomFactor sin sentido comparando el scale
-                // profundo del objetivo anterior contra el START_SCALE
-                // recién reiniciado (ver zoomFactor más abajo). Este
-                // salto sí es instantáneo a propósito: ya tiene su
-                // propio crossfade (transitionBlend), así que no hace
-                // falta disimularlo también.
-                lastFrameScale = scale;
-                displayedScale = scale;
-                targetElapsedSeconds = 0.0;
+            // El objetivo nuevo ya tiene su propio crossfade de
+            // textura (transitionBlend): no hace falta además
+            // interpolar el centro, alcanza con aterrizar
+            // directamente en su primer eslabón.
+            lastActiveWaypoint = 0;
+            displayedCenterX = BigFloat::fromDoubleDouble(TARGETS[visitOrder[visitPosition]].chain[0].x);
+            displayedCenterY = BigFloat::fromDoubleDouble(TARGETS[visitOrder[visitPosition]].chain[0].y);
+            waypointTransitionFromX = displayedCenterX;
+            waypointTransitionFromY = displayedCenterY;
+            waypointTransitionElapsed = WAYPOINT_TRANSITION_DURATION_SECONDS;
+            waypointTransitionStartScale = scale;
 
-                // El objetivo nuevo ya tiene su propio crossfade de
-                // textura (transitionBlend): no hace falta además
-                // interpolar el centro, alcanza con aterrizar
-                // directamente en su primer eslabón.
-                lastActiveWaypoint = 0;
-                displayedCenterX = BigFloat::fromDoubleDouble(TARGETS[visitOrder[visitPosition]].chain[0].x);
-                displayedCenterY = BigFloat::fromDoubleDouble(TARGETS[visitOrder[visitPosition]].chain[0].y);
-                waypointTransitionFromX = displayedCenterX;
-                waypointTransitionFromY = displayedCenterY;
-                waypointTransitionElapsed = WAYPOINT_TRANSITION_DURATION_SECONDS;
-            }
+            startMinibrotSearch();
         }
 
-        // Eslabón activo de la cadena: el más profundo cuyo
-        // umbral ya superamos (ver "Cadena de waypoints por
-        // objetivo" más arriba).
         const auto& chain = TARGETS[visitOrder[visitPosition]].chain;
+        const int activeWaypoint = activeWaypointFor(scale);
 
-        int activeWaypoint = 0;
-
-        for (int i = 0; i < WAYPOINT_CHAIN_LENGTH - 1; ++i)
-        {
-            if (scale < chain[i].threshold)
-            {
-                activeWaypoint = i + 1;
-            }
-        }
-
-        // El waypoint dinámico (si hay uno activo) reemplaza al
-        // último eslabón publicado como destino de la transición —
-        // su propio reinicio de blend ya se disparó en el momento en
-        // que se encontró (ver más arriba), así que acá solo hace
-        // falta elegir la coordenada destino correcta.
+        // Durante el acercamiento a la minicopia, el destino es el
+        // punto de la minicopia que queda en el medio de la vista al
+        // hacer el cambio, no el último eslabón publicado.
         const BigFloat waypointTargetX =
-            dynamicWaypointActive ? dynamicWaypointX : BigFloat::fromDoubleDouble(chain[activeWaypoint].x);
+            minibrotApproachActive ? minibrotFrameX : BigFloat::fromDoubleDouble(chain[activeWaypoint].x);
         const BigFloat waypointTargetY =
-            dynamicWaypointActive ? dynamicWaypointY : BigFloat::fromDoubleDouble(chain[activeWaypoint].y);
+            minibrotApproachActive ? minibrotFrameY : BigFloat::fromDoubleDouble(chain[activeWaypoint].y);
 
         // Si el eslabón activo cambió desde el fotograma anterior,
         // arranca una nueva transición desde el centro que se
         // estaba mostrando en verdad (no necesariamente el eslabón
         // anterior: podría estar todavía a mitad de camino de una
-        // transición previa) hacia el nuevo eslabón. Con un waypoint
-        // dinámico activo, activeWaypoint ya no cambia más (scale
-        // quedó por debajo de todos los umbrales publicados), así
-        // que esta rama no vuelve a dispararse — el blend en curso
-        // sigue hacia el destino dinámico sin reiniciarse de más.
-        if (!dynamicWaypointActive && activeWaypoint != lastActiveWaypoint)
+        // transición previa) hacia el nuevo eslabón. Durante el
+        // acercamiento a la minicopia activeWaypoint ya es el último
+        // y no cambia más.
+        if (!minibrotApproachActive && activeWaypoint != lastActiveWaypoint)
         {
-            waypointTransitionFromX = displayedCenterX;
-            waypointTransitionFromY = displayedCenterY;
-            waypointTransitionElapsed = 0.0;
+            beginCenterTransition();
             lastActiveWaypoint = activeWaypoint;
         }
         else
@@ -1408,12 +1551,21 @@ int main(int argc, char** argv)
             waypointTransitionElapsed / WAYPOINT_TRANSITION_DURATION_SECONDS, 0.0, 1.0
         );
 
-        const BigFloat blendFactor = BigFloat::fromDouble(waypointBlend);
+        // El destino nunca sale de pantalla: su offset EN PANTALLA
+        // (en unidades de scale) se achica linealmente de su valor
+        // inicial a 0, en vez de interpolar el centro en el plano c.
+        // Con el zoom en curso (x6 en los 2 s de la transición), la
+        // interpolación lineal en c dejaba el destino hasta 2.4 veces
+        // más lejos del centro (en pantalla) a mitad de camino que al
+        // empezar: con un destino cerca del borde del cuadro, salía de
+        // pantalla y volvía. Con escala fija las dos coinciden.
+        //   centro = destino - (destino - origen)·(scale/scale0)·(1 - b)
+        const double remaining =
+            std::min(1.0, scale / waypointTransitionStartScale) * (1.0 - waypointBlend);
+        const BigFloat remainingFactor = BigFloat::fromDouble(remaining);
 
-        displayedCenterX = waypointTransitionFromX
-            + (waypointTargetX - waypointTransitionFromX) * blendFactor;
-        displayedCenterY = waypointTransitionFromY
-            + (waypointTargetY - waypointTransitionFromY) * blendFactor;
+        displayedCenterX = waypointTargetX - (waypointTargetX - waypointTransitionFromX) * remainingFactor;
+        displayedCenterY = waypointTargetY - (waypointTargetY - waypointTransitionFromY) * remainingFactor;
 
         const BigFloat& centerX = displayedCenterX;
         const BigFloat& centerY = displayedCenterY;
@@ -1421,13 +1573,39 @@ int main(int argc, char** argv)
         // Cuanto más cerca del borde del fractal estamos, más
         // iteraciones hacen falta para conservar el detalle.
         // Esto nunca se reduce por rendimiento: ver el bloque de
-        // "Presupuesto de rendimiento" más arriba.
+        // "Presupuesto de rendimiento" más arriba. A la fórmula por
+        // profundidad se le suman dos pisos: por el escape más
+        // temprano de los cuadros recibidos (iterationFloor) y, yendo
+        // hacia una minicopia, por su período.
         const double continuousIterations =
             BASE_ITERATIONS + ITERATIONS_PER_OCTAVE * std::log2(START_SCALE / scale);
 
+        int wantedIterations = std::max(static_cast<int>(continuousIterations), iterationFloor);
+
+        if (minibrotApproachActive)
+        {
+            wantedIterations = std::max(wantedIterations, ITERATIONS_PER_MINIBROT_PERIOD * minibrot.period);
+        }
+
+        if (iterationCeiling > 0.0)
+        {
+            iterationCeiling *= std::pow(MINIBROT_SWAP_ITERATION_GROWTH_PER_SECOND, dt);
+
+            if (iterationCeiling >= wantedIterations)
+            {
+                iterationCeiling = 0.0;
+            }
+            else
+            {
+                wantedIterations = static_cast<int>(iterationCeiling);
+            }
+        }
+
         const int maxIterations = std::min(
             MAX_ITERATIONS_CAP,
-            MAX_ITERATIONS_STEP * static_cast<int>(continuousIterations / MAX_ITERATIONS_STEP)
+            wantedIterations < 4 * MAX_ITERATIONS_STEP
+                ? std::max(MIN_ITERATIONS, wantedIterations)
+                : MAX_ITERATIONS_STEP * (wantedIterations / MAX_ITERATIONS_STEP)
         );
 
         // La resolución interna sí se ajusta dinámicamente: es
@@ -1457,7 +1635,8 @@ int main(int argc, char** argv)
             centerY,
             scale,
             maxIterations,
-            allowSupersampling
+            allowSupersampling,
+            viewRotation
         };
 
         // Publica la configuración deseada para este instante (el
@@ -1467,7 +1646,7 @@ int main(int argc, char** argv)
         // el último resultado terminado sin bloquearse. Mientras
         // no haya uno nuevo, se sigue mostrando el último
         // fotograma ya subido: el bucle nunca espera al cálculo.
-        worker.submit(config);
+        worker.submit(config, frameGeneration);
 
         FractalFrame frame;
 
@@ -1534,10 +1713,33 @@ int main(int argc, char** argv)
                 underBudgetFrames = 0;
             }
 
-            lastInterestingFraction = frame.result.interestingFraction;
-            lastFrameScale = frame.scale;
+            // Un fotograma pedido antes de un cambio de objetivo o de
+            // minicopia está en las coordenadas viejas: solo sirve
+            // para el presupuesto de arriba, no se muestra.
+            if (frame.generation == frameGeneration)
+            {
+                lastInterestingFraction = frame.result.interestingFraction;
+                lastFrameScale = frame.scale;
+                lastFrameMaxIterations = frame.maxIterations;
 
-            renderer.updateTexture(frame.width, frame.height, frame.result.pixels);
+                // Piso de iteraciones (ver ITERATIONS_PER_MIN_ESCAPE):
+                // redondeado hacia arriba a cuartos de octava, para que
+                // pequeñas variaciones del mínimo no cambien
+                // maxIterations en cada fotograma (cada cambio altera
+                // un poco los colores).
+                if (std::isfinite(frame.result.minEscapeIteration) && frame.result.minEscapeIteration > 0.0)
+                {
+                    const double wanted = ITERATIONS_PER_MIN_ESCAPE * frame.result.minEscapeIteration;
+                    const double quantized = std::exp2(std::ceil(4.0 * std::log2(wanted)) / 4.0);
+
+                    iterationFloor = std::max(
+                        iterationFloor,
+                        static_cast<int>(std::min(quantized, static_cast<double>(MAX_ITERATIONS_CAP)))
+                    );
+                }
+
+                renderer.updateTexture(frame.width, frame.height, frame.result.pixels);
+            }
         }
 
         // Ver BOREDOM_GRACE_SCALE_FRACTION: no contamos como
@@ -1574,13 +1776,13 @@ int main(int argc, char** argv)
 
         zoomBoost += (zoomBoostTarget - zoomBoost) * boostBlend;
 
-        if (transitionActive && transitionElapsed >= TRANSITION_DURATION_SECONDS)
+        if (transitionActive && transitionElapsed >= transitionDuration)
         {
             transitionActive = false;
         }
 
         const float transitionBlend = transitionActive
-            ? static_cast<float>(transitionElapsed / TRANSITION_DURATION_SECONDS)
+            ? static_cast<float>(transitionElapsed / transitionDuration)
             : 1.0f;
 
         // Piso de displayedScale: cuánto puede recortarse la
@@ -1618,7 +1820,17 @@ int main(int argc, char** argv)
         // dígitos significativos en pantalla — más que eso ni cabe
         // ni aporta nada a simple vista.
         char zoomText[32];
-        std::snprintf(zoomText, sizeof(zoomText), "Z:%.2e", START_SCALE / scale);
+        {
+            // Magnificación total, contando las minicopias ya
+            // atravesadas: puede pasar de 1e308, así que se arma
+            // mantisa y exponente a mano.
+            const double log10Zoom = std::log10(START_SCALE / scale) + accumulatedLog10Zoom;
+            const double exponent = std::floor(log10Zoom);
+            std::snprintf(
+                zoomText, sizeof(zoomText), "Z:%.2fe%+d",
+                std::pow(10.0, log10Zoom - exponent), static_cast<int>(exponent)
+            );
+        }
 
         char coordText[64];
         std::snprintf(
@@ -1626,8 +1838,12 @@ int main(int argc, char** argv)
             displayedCenterX.toDouble(), displayedCenterY.toDouble()
         );
 
+        const double previousZoomFactor =
+            transitionFrameScale > 0.0 ? std::max(1.0, transitionFrameScale / displayedScale) : 1.0;
+
         renderer.render(
-            transitionBlend, static_cast<float>(zoomFactor), zoomText, coordText
+            transitionBlend, static_cast<float>(zoomFactor), zoomText, coordText,
+            static_cast<float>(previousZoomFactor)
         );
 
         glfwSwapBuffers(window);

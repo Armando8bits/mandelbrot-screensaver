@@ -2050,70 +2050,14 @@ namespace
         return true;
     }
 
-    struct PeriodCandidateBF
-    {
-        int period; // -1 si la órbita nunca tuvo un mínimo válido
-        double closestApproach;
-    };
-
-    // Escanea la órbita crítica de c y devuelve el índice de su
-    // acercamiento más fuerte al origen (candidato de período). Corta
-    // si escapa (|z| > 2). Las magnitudes se comparan en double porque
-    // solo importa cuál iteración es la más chica, no su valor exacto.
-    PeriodCandidateBF detectPeriodBF(
-        const BigFloat& cReal,
-        const BigFloat& cImag,
-        int maxIterations,
-        const std::atomic<bool>* cancelFlag = nullptr
-    )
-    {
-        const BigFloat two = BigFloat::fromDouble(2.0);
-
-        BigFloat zReal;
-        BigFloat zImag;
-
-        int bestN = -1;
-        double bestMagSq = std::numeric_limits<double>::infinity();
-
-        for (int n = 1; n <= maxIterations; ++n)
-        {
-            if (searchCancelled(cancelFlag))
-            {
-                return PeriodCandidateBF{-1, std::numeric_limits<double>::infinity()};
-            }
-
-            const BigFloat newZReal = zReal * zReal - zImag * zImag + cReal;
-            const BigFloat newZImag = (zReal * zImag) * two + cImag;
-            zReal = newZReal;
-            zImag = newZImag;
-
-            const double zr = zReal.toDouble();
-            const double zi = zImag.toDouble();
-            const double magSq = zr * zr + zi * zi;
-
-            if (magSq < bestMagSq)
-            {
-                bestMagSq = magSq;
-                bestN = n;
-            }
-
-            if (magSq > 4.0)
-            {
-                break;
-            }
-        }
-
-        return PeriodCandidateBF{bestN, std::sqrt(bestMagSq)};
-    }
-
     struct NucleusRefineResultBF
     {
         BigFloat cReal;
         BigFloat cImag;
         bool converged;
 
-        // |d/dc F^p(0,c)| en el núcleo: su recíproco es el tamaño
-        // natural del componente (ver findNearbyNucleus).
+        // |d/dc F^p(0,c)| en el núcleo. Su recíproco NO es el tamaño
+        // de la minicopia (lo sobreestima; ver minibrotSizeBF).
         double dzdcMagnitudeAtNucleus;
     };
 
@@ -2179,6 +2123,211 @@ namespace
         }
 
         return NucleusRefineResultBF{cReal, cImag, false, 0.0};
+    }
+
+    // --------------------------------------------------------
+    // Minicopia dentro del cuadro (etapa 3 del zoom infinito)
+    // --------------------------------------------------------
+
+    // Período por bola (de primer orden): la bola B(c, r) se lleva por
+    // F^n a ~B(z_n, r·|dz_n/dc|); el primer n en que esa imagen contiene
+    // a 0 es el período del átomo de menor período cuyo núcleo cae
+    // (aproximadamente) dentro de la bola. Es el método estándar para
+    // ubicar la minicopia "dominante" de una vista: a diferencia del
+    // acercamiento más fuerte de la órbita de UN punto (la versión
+    // anterior), mira toda la bola, así que lo que encuentra está en
+    // cuadro. dz/dc en double alcanza: la condición se cumple antes de
+    // que r·|dz| pase de 2, y r >= 1e-300. -1 si la órbita del centro
+    // escapa antes (no hay átomo en la bola) o se cancela.
+    int ballPeriodBF(
+        const BigFloat& cReal,
+        const BigFloat& cImag,
+        double radius,
+        int maxPeriod,
+        const std::atomic<bool>* cancelFlag
+    )
+    {
+        const BigFloat two = BigFloat::fromDouble(2.0);
+        BigFloat zReal;
+        BigFloat zImag;
+        double dzReal = 0.0;
+        double dzImag = 0.0;
+
+        for (int n = 1; n <= maxPeriod; ++n)
+        {
+            if (searchCancelled(cancelFlag))
+            {
+                return -1;
+            }
+
+            const double zr = zReal.toDouble();
+            const double zi = zImag.toDouble();
+            const double newDzReal = 2.0 * (zr * dzReal - zi * dzImag) + 1.0;
+            const double newDzImag = 2.0 * (zr * dzImag + zi * dzReal);
+            dzReal = newDzReal;
+            dzImag = newDzImag;
+
+            const BigFloat newZReal = zReal * zReal - zImag * zImag + cReal;
+            const BigFloat newZImag = (zReal * zImag) * two + cImag;
+            zReal = newZReal;
+            zImag = newZImag;
+
+            const double zMag = std::hypot(zReal.toDouble(), zImag.toDouble());
+
+            if (zMag < radius * std::hypot(dzReal, dzImag))
+            {
+                return n;
+            }
+
+            if (zMag > 2.0)
+            {
+                return -1;
+            }
+        }
+
+        return -1;
+    }
+
+    // Tamaño complejo S de la minicopia de núcleo c y período p
+    // (m_d_size de mathr, mandelbrot-numerics): la minicopia es
+    // aproximadamente c + S·M, con M el conjunto entero (núcleo de su
+    // cardioide en 0, punta de la antena en -2). |S| es su escala y
+    // arg(S) su giro.
+    //   l = 1, b = 1, z = 0;  para i = 1..p-1:  z = z²+c, l = 2·z·l,
+    //   b += 1/l;   S = 1/(b·l²)
+    // 1/|dz/dc| (lo que se usaba antes) vale |S·l|: sobreestimaba la
+    // minicopia en un factor |l|, medido de 1e4 a 1e8 en los objetivos.
+    // l se guarda con exponente aparte porque se sale del rango de
+    // double. Devuelve false si S no es representable en double.
+    bool minibrotSizeBF(
+        const BigFloat& cReal,
+        const BigFloat& cImag,
+        int period,
+        double& sizeReal,
+        double& sizeImag,
+        const std::atomic<bool>* cancelFlag
+    )
+    {
+        const BigFloat two = BigFloat::fromDouble(2.0);
+        BigFloat zReal;
+        BigFloat zImag;
+
+        // l = (lReal + i·lImag)·2^lExponent, con |mantisa| en [0.5, 1)
+        double lReal = 1.0;
+        double lImag = 0.0;
+        long long lExponent = 0;
+        double bReal = 1.0;
+        double bImag = 0.0;
+
+        for (int i = 1; i < period; ++i)
+        {
+            if (searchCancelled(cancelFlag))
+            {
+                return false;
+            }
+
+            const BigFloat newZReal = zReal * zReal - zImag * zImag + cReal;
+            const BigFloat newZImag = (zReal * zImag) * two + cImag;
+            zReal = newZReal;
+            zImag = newZImag;
+
+            const double zr = 2.0 * zReal.toDouble();
+            const double zi = 2.0 * zImag.toDouble();
+            const double newLReal = zr * lReal - zi * lImag;
+            const double newLImag = zr * lImag + zi * lReal;
+
+            int exponent = 0;
+            const double mag = std::hypot(newLReal, newLImag);
+
+            if (!(mag > 0.0) || !std::isfinite(mag))
+            {
+                return false;
+            }
+
+            std::frexp(mag, &exponent);
+            lReal = std::ldexp(newLReal, -exponent);
+            lImag = std::ldexp(newLImag, -exponent);
+            lExponent += exponent;
+
+            // b += 1/l; los términos con l enorme ya no aportan.
+            if (lExponent < 1000)
+            {
+                const double inverseNorm = 1.0 / (lReal * lReal + lImag * lImag);
+                const int shift = static_cast<int>(-lExponent);
+                bReal += std::ldexp(lReal * inverseNorm, shift);
+                bImag += std::ldexp(-lImag * inverseNorm, shift);
+            }
+        }
+
+        // S = 1/(b·l²) = 1/(b·m²) · 2^(-2·lExponent)
+        const double m2Real = lReal * lReal - lImag * lImag;
+        const double m2Imag = 2.0 * lReal * lImag;
+        const double denomReal = bReal * m2Real - bImag * m2Imag;
+        const double denomImag = bReal * m2Imag + bImag * m2Real;
+        const double denomNorm = denomReal * denomReal + denomImag * denomImag;
+        const long long shift = -2 * lExponent;
+
+        if (!(denomNorm > 0.0) || !std::isfinite(denomNorm) || shift < -1000 || shift > 1000)
+        {
+            return false;
+        }
+
+        sizeReal = std::ldexp(denomReal / denomNorm, static_cast<int>(shift));
+        sizeImag = std::ldexp(-denomImag / denomNorm, static_cast<int>(shift));
+        const double magnitude = std::hypot(sizeReal, sizeImag);
+        return magnitude > 0.0 && std::isfinite(magnitude);
+    }
+
+    // ¿Isla (minicopia con cardioide) o satélite (bulbo con forma de
+    // disco pegado a otro componente)? Solo las islas son copias del
+    // conjunto entero. En una isla, c + S·(0.4+0.2i) cae afuera, más
+    // allá de la cúspide, y escapa en ~35 períodos (medido igual a
+    // profundidades de 1e-2 a 1e-18). En un disco de radio ~0.5·|S|
+    // cae adentro y no escapa nunca. Fuera del eje real a propósito:
+    // en el eje real todo punto entre -2 y 0.25 pertenece al
+    // conjunto (sin ser interior), y la prueba no distinguiría nada.
+    bool isIslandBF(
+        const BigFloat& cReal,
+        const BigFloat& cImag,
+        int period,
+        double sizeReal,
+        double sizeImag,
+        const std::atomic<bool>* cancelFlag
+    )
+    {
+        constexpr double PROBE_REAL = 0.4;
+        constexpr double PROBE_IMAG = 0.2;
+        constexpr int PROBE_PERIODS = 64;
+
+        const BigFloat probeReal = cReal + BigFloat::fromDouble(sizeReal * PROBE_REAL - sizeImag * PROBE_IMAG);
+        const BigFloat probeImag = cImag + BigFloat::fromDouble(sizeReal * PROBE_IMAG + sizeImag * PROBE_REAL);
+
+        BigFloat zReal;
+        BigFloat zImag;
+        const long long limit = static_cast<long long>(PROBE_PERIODS) * period;
+
+        for (long long n = 0; n < limit; ++n)
+        {
+            if (searchCancelled(cancelFlag))
+            {
+                return false;
+            }
+
+            const BigFloat xy = zReal * zImag;
+            const BigFloat newZReal = zReal * zReal - zImag * zImag + probeReal;
+            zImag = xy + xy + probeImag;
+            zReal = newZReal;
+
+            const double x = zReal.toDouble();
+            const double y = zImag.toDouble();
+
+            if (x * x + y * y > 4.0)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
 
@@ -2301,63 +2450,71 @@ MandelbrotResult generateMandelbrot(
     };
 }
 
-NucleusSearchResult findNearbyNucleus(
+MinibrotSearchResult findMinibrotInView(
     const BigFloat& centerX,
     const BigFloat& centerY,
-    int maxScanIterations,
+    double radius,
+    int maxPeriod,
     const std::atomic<bool>* cancelFlag
 )
 {
-    const PeriodCandidateBF candidate = detectPeriodBF(centerX, centerY, maxScanIterations, cancelFlag);
+    const MinibrotSearchResult notFound{false, BigFloat(), BigFloat(), 0, 0.0, 0.0};
 
-    // periodo=1: el acercamiento más fuerte es el propio c en n=1; el
-    // núcleo de un componente periodo-1 es c=0 exacto (la cardioide
-    // principal), no una minicopia. Ver el comentario en la versión
-    // anterior de esta función: ese caso se volvía aburrido de inmediato.
-    if (candidate.period <= 1)
+    // Si en la bola del cuadro el átomo de menor período es un
+    // satélite (lo normal en los valles de la cardioide principal),
+    // se achica la bola alrededor del centro hasta dar con una isla.
+    // Medido: "Lightning" a 0.1 da un bulbo de período 4; con la bola
+    // en 3e-4, una isla de período 77 y tamaño 4e-7.
+    constexpr double RADIUS_FACTORS[] = {1.0, 0.3, 0.1, 0.03, 0.01, 0.003, 0.001};
+
+    for (double factor : RADIUS_FACTORS)
     {
-        return NucleusSearchResult{false, BigFloat(), BigFloat(), 0, 0.0};
+        const double r = radius * factor;
+        const int period = ballPeriodBF(centerX, centerY, r, maxPeriod, cancelFlag);
+
+        if (period < 2)
+        {
+            // Sin átomo antes de que escape la órbita del centro: con
+            // una bola más chica tampoco aparece uno.
+            return notFound;
+        }
+
+        const NucleusRefineResultBF nucleus = findNucleusBF(centerX, centerY, period, cancelFlag);
+
+        if (!nucleus.converged)
+        {
+            continue;
+        }
+
+        double sizeReal = 0.0;
+        double sizeImag = 0.0;
+
+        if (!minibrotSizeBF(nucleus.cReal, nucleus.cImag, period, sizeReal, sizeImag, cancelFlag))
+        {
+            continue;
+        }
+
+        // Validación: dentro de la bola (con margen) y más chica que
+        // ella. Newton puede converger a un núcleo de período menor
+        // que divide a p (F^p también se anula ahí); entonces el
+        // tamaño sale absurdo (medido: 1e141) y queda descartado acá.
+        const double distance = std::hypot(
+            (nucleus.cReal - centerX).toDouble(), (nucleus.cImag - centerY).toDouble()
+        );
+        const double sizeMagnitude = std::hypot(sizeReal, sizeImag);
+
+        if (!(sizeMagnitude < r) || distance > 1.5 * r)
+        {
+            continue;
+        }
+
+        if (!isIslandBF(nucleus.cReal, nucleus.cImag, period, sizeReal, sizeImag, cancelFlag))
+        {
+            continue;
+        }
+
+        return MinibrotSearchResult{true, nucleus.cReal, nucleus.cImag, period, sizeReal, sizeImag};
     }
 
-    const NucleusRefineResultBF refined = findNucleusBF(centerX, centerY, candidate.period, cancelFlag);
-
-    if (!refined.converged || refined.dzdcMagnitudeAtNucleus < 1e-280)
-    {
-        return NucleusSearchResult{false, BigFloat(), BigFloat(), 0, 0.0};
-    }
-
-    // Radio natural del componente en el plano c.
-    const double sizeEstimate = 1.0 / refined.dzdcMagnitudeAtNucleus;
-
-    // El núcleo exacto es el centro superatractor (liso, sin detalle).
-    // El borde rico en filamentos está a una distancia del orden de
-    // sizeEstimate: se desplaza el destino hacia el borde, en la misma
-    // dirección en que ya se venía (del centro de partida al núcleo,
-    // prolongada). Ver la versión anterior para el razonamiento.
-    double dirReal = (refined.cReal - centerX).toDouble();
-    double dirImag = (refined.cImag - centerY).toDouble();
-    const double dirMag = std::hypot(dirReal, dirImag);
-
-    if (dirMag < 1e-300)
-    {
-        dirReal = 0.6;
-        dirImag = 0.8;
-    }
-    else
-    {
-        dirReal /= dirMag;
-        dirImag /= dirMag;
-    }
-
-    constexpr double BOUNDARY_OFFSET_FACTOR = 1.2;
-    const BigFloat offsetX = BigFloat::fromDouble(dirReal * sizeEstimate * BOUNDARY_OFFSET_FACTOR);
-    const BigFloat offsetY = BigFloat::fromDouble(dirImag * sizeEstimate * BOUNDARY_OFFSET_FACTOR);
-
-    return NucleusSearchResult{
-        true,
-        refined.cReal + offsetX,
-        refined.cImag + offsetY,
-        candidate.period,
-        sizeEstimate
-    };
+    return notFound;
 }

@@ -77,45 +77,44 @@ MandelbrotResult generateMandelbrot(
     const std::atomic<bool>* cancelFlag = nullptr
 );
 
-struct NucleusSearchResult
+// Minicopia ("isla": copia del conjunto entero con su propia
+// cardioide) dentro del cuadro. El tamaño es complejo: la minicopia es
+// aproximadamente núcleo + size·M, con M el conjunto entero (núcleo de
+// la cardioide en 0, punta de la antena en -2), así que |size| es su
+// escala y arg(size) su giro. Medido en las minicopias del final de
+// Seahorse, EJS y Lightning: comparada con el conjunto entero girado
+// arg(size) y calculado con las iteraciones equivalentes (n en el
+// conjunto entero ~ n·período en la minicopia), la forma coincide;
+// lo que difiere es el halo de filamentos de alrededor (ver "Zoom
+// infinito" en main.cpp).
+struct MinibrotSearchResult
 {
     bool found;
 
-    // Punto YA DESPLAZADO desde el núcleo exacto hacia el borde del
-    // componente (ver el comentario junto a la implementación): el
-    // núcleo en sí es el centro superatractor, liso y sin detalle,
-    // de la minicopia — el borde rico en filamentos autosimilares
-    // está a una distancia proporcional a sizeEstimate, no en el
-    // propio núcleo. Este es el punto que conviene usar como
-    // próximo destino de cámara, no el núcleo puro.
     BigFloat x;
     BigFloat y;
 
     int period;
 
-    // Estimación estándar (1/|d/dc F^p(0,c)| en el núcleo) del radio,
-    // en el plano c, del componente hiperbólico encontrado.
-    double sizeEstimate;
+    double sizeReal;
+    double sizeImag;
 };
 
-// Busca el núcleo exacto (el punto donde la órbita CRÍTICA es
-// periódica de forma exacta) de la minicopia embebida más cercana
-// a (centerX, centerY): escanea la órbita crítica de ese punto en
-// busca de su acercamiento más fuerte al origen (candidato de
-// período), refina con el método de Newton hasta convergencia, y
-// devuelve un punto desplazado hacia el borde del componente (ver
-// NucleusSearchResult) en vez del núcleo puro. found=false si no
-// hay ningún acercamiento suficientemente convincente, o si Newton
-// no converge — quien llama debe usar un respaldo (por ejemplo,
-// saltar a un punto de interés publicado) en ese caso.
+// Busca la minicopia dominante (la de menor período) dentro de la bola
+// de radio `radius` alrededor de (centerX, centerY): período por bola,
+// núcleo por Newton, tamaño por la estimación de mathr y descarte de
+// satélites (bulbos con forma de disco, que no son copias del
+// conjunto). Si el átomo dominante es un satélite, achica la bola
+// alrededor del centro. found=false si no hay isla.
 //
-// Es cara (todo en BigFloat: ~0.1-0.6 s con los períodos de los
-// objetivos actuales, y crece con el período), así que main.cpp la
-// corre en un hilo aparte. Si cancelFlag pasa a true, corta en la
-// siguiente iteración y devuelve found=false.
-NucleusSearchResult findNearbyNucleus(
+// Es cara (todo en BigFloat: ~0.1-0.4 s con los objetivos actuales y
+// crece con el período), así que main.cpp la corre en un hilo aparte.
+// Si cancelFlag pasa a true, corta en la siguiente iteración y
+// devuelve found=false.
+MinibrotSearchResult findMinibrotInView(
     const BigFloat& centerX,
     const BigFloat& centerY,
-    int maxScanIterations,
+    double radius,
+    int maxPeriod,
     const std::atomic<bool>* cancelFlag = nullptr
 );

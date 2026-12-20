@@ -1043,6 +1043,27 @@ namespace
 
         for (int n = startN; n < maxIterations; ++n)
         {
+            if (refIndex >= refLength)
+            {
+                // La referencia se acabó (su órbita escapó antes que la
+                // de este píxel). Mismo rebase exacto que ante una
+                // cancelación (ver "Rebasing" más arriba): como Z_0 = 0,
+                // dz = z_n - Z_0 = z_n, y se sigue desde el principio de
+                // la referencia. Antes el píxel se daba por interior:
+                // con el centro de la cámara afuera del conjunto (lo
+                // normal en el borde) y maxIterations más largo que su
+                // órbita, eso pintaba de negro todo lo que tardaba más
+                // en escapar que el propio centro. Medido en una
+                // minicopia de período 1312 a 3.5e-20: 100% de la
+                // imagen negra sin SA, bloques negros por tile con SA.
+                dzReal += zr;
+                dzImag += zi;
+                zr = 0.0;
+                zi = 0.0;
+                refIndex = 0;
+                iterationsSinceRebase = 0;
+            }
+
             const double zFullRealOld = zr + dzReal;
             const double zFullImagOld = zi + dzImag;
 
@@ -1072,35 +1093,6 @@ namespace
             {
                 dr *= 1e-150;
                 di *= 1e-150;
-            }
-
-            if (refIndex >= refLength)
-            {
-                // La referencia se acabó (escapó antes que este
-                // píxel) sin que este píxel se resolviera todavía:
-                // no queda ninguna Z válida para seguir combinando
-                // con dz de forma barata. A diferencia de una
-                // cancelación (donde el z real es CHICO, y por eso
-                // vale rebasear contra Z_0=0 sin aproximar nada, ver
-                // "Rebasing" más arriba), acá zr ya tiene magnitud
-                // mayor a 2 —es justo por eso que la referencia paró
-                // ahí—: no hay ninguna base chica y confiable desde
-                // la cual reiniciar. (Una versión anterior de este
-                // bloque intentaba un chequeo "proxy" con zr+dzReal
-                // para adivinar si ya había escapado: resultó ser
-                // casi una tautología —con zr ya por encima del
-                // radio de escape, casi cualquier dz deja la suma
-                // por encima de 4— así que declaraba "escapado" de
-                // forma prematura para píxeles que en realidad
-                // seguían resolviéndose mucho más adelante o nunca.
-                // Hace falta precisión completa para saber qué pasa
-                // de verdad.)
-                if (!allowFallback)
-                {
-                    return PerturbationResult{ EscapeResult{maxIterations, 0.0, 0.0}, false };
-                }
-
-                return PerturbationResult{ EscapeResult{n, 0.0, 0.0}, true };
             }
 
             zr = orbit.zReal[refIndex];
@@ -1148,7 +1140,21 @@ namespace
 
             ++iterationsSinceRebase;
 
-            if (actualReal == checkReal && actualImag == checkImag)
+            // Solo vale comparar z = Z + dz en double si dz sobrevive a
+            // la suma. En zoom profundo dz queda muy por debajo de la
+            // precisión de Z, z en double es solo Z, y cuando la
+            // referencia sombrea el ciclo de una minicopia cercana sus
+            // valores se repiten en double: la comparación detectaba
+            // el "ciclo" de la referencia, no el del píxel, y lo daba
+            // por interior. Medido en una minicopia de período 1312 a
+            // 3.5e-20: todos los píxeles cortaban en n=10814, y en
+            // BigFloat escapaban en 37062, 81697... Un píxel interior
+            // de verdad pasa cerca de 0 en cada período, rebasea, y
+            // ahí dz pasa a ser el z completo: la detección sigue
+            // funcionando para él.
+            const bool dzResolved = dzMagSq > actualMagSq * 1e-20;
+
+            if (dzResolved && actualReal == checkReal && actualImag == checkImag)
             {
                 return PerturbationResult{ EscapeResult{maxIterations, actualReal, actualImag}, false };
             }

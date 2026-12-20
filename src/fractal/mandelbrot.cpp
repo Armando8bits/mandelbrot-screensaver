@@ -38,6 +38,7 @@ namespace
     {
         size_t interestingCount = 0;
 
+
         // Una excepción lanzada dentro de un hilo (ver runGeneration)
         // no puede cruzar de vuelta al hilo que lo creó: si escapa
         // sin capturarse ahí mismo, std::terminate mata TODO el
@@ -77,6 +78,39 @@ namespace
         double smoothIterations;
         double normalReal;
         double normalImag;
+    };
+
+    // Rotación de la vista (MandelbrotConfig::rotation): el offset de
+    // pantalla (ox, oy) de un píxel corresponde a c = centro +
+    // e^{i·rotation}·(ox + i·oy). La normal de iluminación sale en el
+    // plano c y se vuelve a llevar a la pantalla (e^{-i·rotation})
+    // para que la luz venga siempre del mismo lado de la imagen: así
+    // una minicopia y el conjunto entero rotado se ven iguales (ver
+    // el cambio al conjunto entero en main.cpp).
+    struct ViewRotation
+    {
+        double cosA;
+        double sinA;
+
+        explicit ViewRotation(double angle)
+            : cosA(std::cos(angle)), sinA(std::sin(angle))
+        {
+        }
+
+        void apply(double ox, double oy, double& outReal, double& outImag) const
+        {
+            outReal = ox * cosA - oy * sinA;
+            outImag = ox * sinA + oy * cosA;
+        }
+
+        PixelData screenPixel(double smooth, const EscapeResult& escape) const
+        {
+            return PixelData{
+                smooth,
+                escape.normalReal * cosA + escape.normalImag * sinA,
+                -escape.normalReal * sinA + escape.normalImag * cosA
+            };
+        }
     };
 
     // Qué tan aferrado queda el rango de color [min,max] al de
@@ -1297,16 +1331,24 @@ namespace
             static_cast<double>(width) /
             static_cast<double>(height);
 
-        const Coord xMin = centerX - config.scale * aspectRatio;
-        const Coord xMax = centerX + config.scale * aspectRatio;
-        const Coord yMin = centerY - config.scale;
-        const Coord yMax = centerY + config.scale;
+        // Offset de cada píxel respecto del centro, rotado por
+        // config.rotation (ver ViewRotation).
+        const ViewRotation rotation(config.rotation);
+        const double xMin = -config.scale * aspectRatio;
+        const double xRange = config.scale * aspectRatio * 2.0;
+        const double yMin = -config.scale;
+        const double yRange = config.scale * 2.0;
+        const double dxStep = xRange / width;
+        const double dyStep = yRange / height;
 
-        const Coord xRange = xMax - xMin;
-        const Coord yRange = yMax - yMin;
-
-        const Coord dx = xRange * (1.0 / width);
-        const Coord dy = yRange * (1.0 / height);
+        const auto pointAt = [&](double offsetX, double offsetY, Coord& x, Coord& y)
+        {
+            double rx = 0.0;
+            double ry = 0.0;
+            rotation.apply(offsetX, offsetY, rx, ry);
+            x = centerX + rx;
+            y = centerY + ry;
+        };
 
         size_t localInterestingCount = 0;
 
@@ -1322,13 +1364,17 @@ namespace
                 break;
             }
 
-            const Coord y =
+            const double offsetY =
                 yMin + yRange * (static_cast<double>(py) / height);
 
             for (int px = 0; px < width; ++px)
             {
-                const Coord x =
+                const double offsetX =
                     xMin + xRange * (static_cast<double>(px) / width);
+
+                Coord x{};
+                Coord y{};
+                pointAt(offsetX, offsetY, x, y);
 
                 const EscapeResult centerEscape = computeEscape(x, y, config.maxIterations);
                 const bool centerInterior = isInterior(centerEscape, config.maxIterations);
@@ -1392,10 +1438,12 @@ namespace
 
                         for (const auto& offset : OFFSETS)
                         {
+                            Coord sampleX{};
+                            Coord sampleY{};
+                            pointAt(offsetX + dxStep * offset[0], offsetY + dyStep * offset[1], sampleX, sampleY);
+
                             const EscapeResult sample = computeEscape(
-                                x + dx * offset[0],
-                                y + dy * offset[1],
-                                config.maxIterations
+                                sampleX, sampleY, config.maxIterations
                             );
 
                             smoothSum += isInterior(sample, config.maxIterations)
@@ -1411,7 +1459,7 @@ namespace
                     stats.maxInterestingSmooth = std::max(stats.maxInterestingSmooth, smoothSum);
                 }
 
-                pixelBuffer[index] = PixelData{smoothSum, centerEscape.normalReal, centerEscape.normalImag};
+                pixelBuffer[index] = rotation.screenPixel(smoothSum, centerEscape);
             }
         }
 
@@ -1453,6 +1501,8 @@ namespace
 
         const double dxStep = xRange / width;
         const double dyStep = yRange / height;
+
+        const ViewRotation rotation(config.rotation);
 
         // Presupuesto de fallback: sin esto, un fotograma donde
         // muchos píxeles necesiten recalcularse en BigFloat (cerca
@@ -1565,15 +1615,19 @@ namespace
                 break;
             }
 
-            const double dcImag =
+            const double offsetY =
                 yMin + yRange * (static_cast<double>(py) / height);
 
             const int tileY = py / SA_TILE_SIZE;
 
             for (int px = 0; px < width; ++px)
             {
-                const double dcReal =
+                const double offsetX =
                     xMin + xRange * (static_cast<double>(px) / width);
+
+                double dcReal = 0.0;
+                double dcImag = 0.0;
+                rotation.apply(offsetX, offsetY, dcReal, dcImag);
 
                 const int tileX = px / SA_TILE_SIZE;
                 const int skipIterations = skipGrid.at(tileX, tileY);
@@ -1607,10 +1661,12 @@ namespace
 
                         for (const auto& offset : OFFSETS)
                         {
+                            double sampleReal = 0.0;
+                            double sampleImag = 0.0;
+                            rotation.apply(offsetX + dxStep * offset[0], offsetY + dyStep * offset[1], sampleReal, sampleImag);
+
                             const EscapeResult sample = resolvePixel(
-                                dcReal + dxStep * offset[0],
-                                dcImag + dyStep * offset[1],
-                                skipIterations
+                                sampleReal, sampleImag, skipIterations
                             );
 
                             smoothSum += isInterior(sample, config.maxIterations)
@@ -1626,7 +1682,7 @@ namespace
                     stats.maxInterestingSmooth = std::max(stats.maxInterestingSmooth, smoothSum);
                 }
 
-                pixelBuffer[index] = PixelData{smoothSum, centerEscape.normalReal, centerEscape.normalImag};
+                pixelBuffer[index] = rotation.screenPixel(smoothSum, centerEscape);
             }
         }
 
@@ -1924,14 +1980,14 @@ namespace
 
     // --------------------------------------------------------
     // Búsqueda automática del núcleo de una minicopia embebida
-    // ("zoom infinito": ver findNearbyNucleus más abajo). Un núcleo
+    // ("zoom infinito": ver findMinibrotInView más abajo). Un núcleo
     // es el punto c donde la órbita CRÍTICA (arranca en z=0) es
     // EXACTAMENTE periódica: F^p(0,c)=0 para algún período p — el
     // centro exacto de una copia en miniatura del propio conjunto.
     // Todo en BigFloat: la versión anterior en DoubleDouble no podía
     // ubicar núcleos de minicopias más chicas que ~1e-30.
     //
-    // Las tres funciones aceptan cancelFlag (el mismo patrón que
+    // Todas aceptan cancelFlag (el mismo patrón que
     // generateMandelbrot): main.cpp corre la búsqueda en un hilo
     // aparte y la cancela si cambia de objetivo o si el programa
     // termina. Se revisa en cada iteración de la órbita, así que la
@@ -2240,7 +2296,8 @@ MandelbrotResult generateMandelbrot(
     return MandelbrotResult
     {
         std::move(pixels),
-        static_cast<double>(totalInteresting) / totalPixels
+        static_cast<double>(totalInteresting) / totalPixels,
+        rawMinInteresting
     };
 }
 

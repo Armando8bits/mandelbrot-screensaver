@@ -49,6 +49,7 @@ namespace
         uniform sampler2D uPreviousTexture;
         uniform float uBlend;
         uniform float uZoomFactor;
+        uniform float uPreviousZoomFactor;
 
         // Muestra nítida, sin desenfoque. Antes se mezclaba al 50%
         // con un promedio 3x3 para amortiguar el ruido de color en
@@ -78,7 +79,10 @@ namespace
                 digitalZoomUv(vTexCoord, uZoomFactor)
             );
 
-            vec4 previous = blurredSample(uPreviousTexture, vTexCoord);
+            vec4 previous = blurredSample(
+                uPreviousTexture,
+                digitalZoomUv(vTexCoord, uPreviousZoomFactor)
+            );
             fragColor = mix(previous, current, uBlend);
         }
     )GLSL";
@@ -130,6 +134,7 @@ Renderer::Renderer(int width, int height)
       previousTextureUniformLocation_(-1),
       blendUniformLocation_(-1),
       zoomFactorUniformLocation_(-1),
+      previousZoomFactorUniformLocation_(-1),
       overlayVao_(0),
       overlayVbo_(0),
       overlayShaderProgram_(0),
@@ -310,6 +315,11 @@ Renderer::Renderer(int width, int height)
     zoomFactorUniformLocation_ = glGetUniformLocation(
         shaderProgram_,
         "uZoomFactor"
+    );
+
+    previousZoomFactorUniformLocation_ = glGetUniformLocation(
+        shaderProgram_,
+        "uPreviousZoomFactor"
     );
 
 
@@ -583,7 +593,8 @@ void Renderer::render(
     float blend,
     float zoomFactor,
     const std::string& overlayLine1,
-    const std::string& overlayLine2
+    const std::string& overlayLine2,
+    float previousZoomFactor
 )
 {
     // --------------------------------------------------------
@@ -621,6 +632,7 @@ void Renderer::render(
 
     glUniform1f(blendUniformLocation_, blend);
     glUniform1f(zoomFactorUniformLocation_, zoomFactor);
+    glUniform1f(previousZoomFactorUniformLocation_, previousZoomFactor);
 
 
     // --------------------------------------------------------

@@ -34,6 +34,14 @@ struct MandelbrotConfig
     // dejó de responder (ni el mouse para cerrar el screensaver
     // reacciona a tiempo).
     bool allowSupersampling;
+
+    // Rotación de la vista en radianes: el punto de pantalla con
+    // offset (x, y) respecto del centro es c = centro +
+    // e^{i·rotation}·(x + i·y). Sirve para pasar de una minicopia
+    // (que es el conjunto entero girado arg(tamaño)) al conjunto
+    // entero sin que la imagen gire (ver main.cpp).
+    double rotation = 0.0;
+
 };
 
 struct MandelbrotResult
@@ -45,6 +53,16 @@ struct MandelbrotResult
     // escapa casi de inmediato). Sirve para detectar cuándo la
     // cámara cayó en una zona visualmente aburrida.
     double interestingFraction;
+
+    // Iteración de escape (suave) más baja entre los píxeles de borde
+    // del cuadro; infinito si no escapó ninguno. En zoom profundo
+    // hasta el píxel más fácil tarda miles de iteraciones, y cerca de
+    // una minicopia la fórmula por profundidad de main.cpp se queda
+    // corta: medido al final de la cadena EJS (3e-17), el más fácil
+    // escapa en 5119 y maxIterations era 5225, con 96% de la imagen
+    // en negro; con 3 veces ese mínimo, ~1%. main.cpp lo usa como
+    // piso de maxIterations.
+    double minEscapeIteration = 0.0;
 };
 
 // cancelFlag es opcional: si no es null y se pone en true a mitad

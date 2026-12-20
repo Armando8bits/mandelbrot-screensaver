@@ -49,11 +49,18 @@ public:
     // centro, pensado para un público con formación técnica que
     // quiera saber "qué tan profundo" y "dónde" está la cámara.
     // Vacío = no dibuja nada.
+    //
+    // previousZoomFactor: lo mismo que zoomFactor para la textura
+    // congelada. En el cambio de una minicopia al conjunto entero
+    // (ver main.cpp) el crossfade dura más y la imagen congelada
+    // tiene que seguir acercándose con la cámara; en los reinicios
+    // queda en 1.0 (quieta).
     void render(
         float blend = 1.0f,
         float zoomFactor = 1.0f,
         const std::string& overlayLine1 = "",
-        const std::string& overlayLine2 = ""
+        const std::string& overlayLine2 = "",
+        float previousZoomFactor = 1.0f
     );
 
 private:
@@ -87,6 +94,7 @@ private:
     int previousTextureUniformLocation_;
     int blendUniformLocation_;
     int zoomFactorUniformLocation_;
+    int previousZoomFactorUniformLocation_;
 
     unsigned int overlayVao_;
     unsigned int overlayVbo_;

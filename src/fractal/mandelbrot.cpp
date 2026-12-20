@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -186,13 +187,28 @@ namespace
         outMax = smoothedMaxInteresting;
     }
 
-    // Por debajo de esta escala, un double normal ya no distingue
-    // puntos vecinos entre sí (ver doubledouble.hpp) y hace falta
-    // pasar a double-double. Por encima, usar double-double sería
-    // ~5-10x más lento por píxel sin ninguna ganancia de
-    // precisión real, así que el camino rápido (double) se usa
-    // mientras alcance.
-    constexpr double EXTENDED_PRECISION_THRESHOLD = 1e-11;
+    // Por debajo de esta escala se usa perturbación (órbita de
+    // referencia en BigFloat + dz en double) en vez de iterar cada
+    // píxel directo en double. Antes el cambio era en 1e-11, cuando
+    // un double ya no distingue píxeles vecinos; pero mucho antes de
+    // eso el redondeo, amplificado por miles de iteraciones cerca del
+    // borde, ya daba escapes equivocados. Medido contra BigFloat
+    // (EJS y Seahorse, 400 píxeles al azar), píxeles mal calculados:
+    //   escala   directo     perturbación
+    //   3e-8     0.75-3.5%   0.5%
+    //   1e-8     2-2.5%      0.25-0.5%
+    //   1e-9     4-4.75%     1-1.25%
+    //   2e-11    6-13%       0-0.25%
+    // y en velocidad (a 191x107) la perturbación empata en 1e-8 y es
+    // hasta 2.5 veces más rápida más abajo (su SA saltea las primeras
+    // miles de iteraciones); más arriba es 1.5-2 veces más lenta.
+    constexpr double EXTENDED_PRECISION_THRESHOLD = 2e-8;
+
+    // Distancia máxima (en escalas) entre el centro de la vista y la
+    // referencia pedida (MandelbrotConfig::referenceX) para usarla: la
+    // esquina de la vista está a ~2 escalas del centro, así que hasta 4
+    // la referencia queda dentro o al lado del cuadro.
+    constexpr double REFERENCE_MAX_OFFSET_SCALES = 4.0;
 
     // Chequeo clásico de pertenencia a la cardioide principal y
     // al bulbo de período 2: son las dos regiones interiores
@@ -809,7 +825,8 @@ namespace
         int width,
         int height,
         double scale,
-        int maxIterations
+        int maxIterations,
+        double refOffsetMagnitude = 0.0
     )
     {
         const double aspectRatio = static_cast<double>(width) / static_cast<double>(height);
@@ -845,8 +862,17 @@ namespace
                 const double dcXEnd = xMin + xRange * (static_cast<double>(pxEnd) / width);
                 const double cornerDcReal = std::max(std::abs(dcXStart), std::abs(dcXEnd));
 
+                // La serie solo depende de |dc| (cada término es un
+                // coeficiente por una potencia de dc), así que alcanza
+                // con una cota del módulo: la esquina más lejana del
+                // tile más el offset del centro respecto de la
+                // referencia. Sin offset es el mismo |dc| de antes, y la
+                // cota no depende del giro de la vista.
+                const double cornerMagnitude =
+                    std::hypot(cornerDcReal, cornerDcImag) + refOffsetMagnitude;
+
                 grid.skips[static_cast<size_t>(ty) * tileCountX + tx] = computeSeriesApproxSkip(
-                    orbit, cornerDcReal, cornerDcImag, maxIterations
+                    orbit, cornerMagnitude, 0.0, maxIterations
                 );
             }
         }
@@ -1319,6 +1345,8 @@ namespace
         const Coord& centerY,
         int rowStart,
         int rowEnd,
+        int colStart,
+        int colEnd,
         std::vector<PixelData>& pixelBuffer,
         PartialStats& stats,
         const std::atomic<bool>* cancelFlag
@@ -1367,7 +1395,7 @@ namespace
             const double offsetY =
                 yMin + yRange * (static_cast<double>(py) / height);
 
-            for (int px = 0; px < width; ++px)
+            for (int px = colStart; px < colEnd; ++px)
             {
                 const double offsetX =
                     xMin + xRange * (static_cast<double>(px) / width);
@@ -1463,7 +1491,7 @@ namespace
             }
         }
 
-        stats.interestingCount = localInterestingCount;
+        stats.interestingCount += localInterestingCount;
     }
 
     // Espejo de generateRows() para el camino de perturbación: la
@@ -1483,6 +1511,11 @@ namespace
         const SkipGrid& skipGrid,
         int rowStart,
         int rowEnd,
+        int colStart,
+        int colEnd,
+        double refOffsetReal,
+        double refOffsetImag,
+        std::atomic<int64_t>& fallbackBudget,
         std::vector<PixelData>& pixelBuffer,
         PartialStats& stats,
         const std::atomic<bool>* cancelFlag
@@ -1504,16 +1537,18 @@ namespace
 
         const ViewRotation rotation(config.rotation);
 
-        // Presupuesto de fallback: sin esto, un fotograma donde
-        // muchos píxeles necesiten recalcularse en BigFloat (cerca
-        // de una minicopia del conjunto, donde la perturbación
-        // falla más seguido) podía tardar decenas de segundos —
-        // cada píxel en BigFloat cuesta ~200x lo que uno normal.
-        // Una vez agotado el presupuesto de esta franja de filas,
-        // se acepta el resultado aproximado de la perturbación en
-        // vez de pagar ese costo: alguna imprecisión puntual de
-        // color es preferible a que el screensaver se cuelgue.
-        constexpr double MAX_FALLBACK_FRACTION = 0.05;
+        // dc de un píxel: su offset (girado) respecto del centro de la
+        // vista, más el del centro respecto de la referencia (ver
+        // MandelbrotConfig::referenceX).
+        const auto toDc = [&](double offsetX, double offsetY, double& dcReal, double& dcImag)
+        {
+            rotation.apply(offsetX, offsetY, dcReal, dcImag);
+            dcReal += refOffsetReal;
+            dcImag += refOffsetImag;
+        };
+
+        // fallbackBudget: ver MAX_FALLBACK_FRACTION. Es uno solo por
+        // fotograma, compartido entre los hilos.
 
         // Techo de iteraciones para UNA sola llamada de fallback,
         // independiente de config.maxIterations: sin esto, un
@@ -1533,13 +1568,9 @@ namespace
         // arriesgar que el fotograma entero se cuelgue.
         constexpr int MAX_FALLBACK_ITERATIONS = 500;
 
-        int64_t fallbackBudget = static_cast<int64_t>(
-            (rowEnd - rowStart) * static_cast<int64_t>(width) * MAX_FALLBACK_FRACTION
-        );
-
         const auto resolvePixel = [&](double dcReal, double dcImag, int skipIterations) -> EscapeResult
         {
-            const bool allowFallback = fallbackBudget > 0;
+            const bool allowFallback = fallbackBudget.load(std::memory_order_relaxed) > 0;
 
             const PerturbationResult result = computeEscapePerturbation(
                 dcReal, dcImag, orbit, config.maxIterations, allowFallback, skipIterations
@@ -1565,7 +1596,7 @@ namespace
                 // 1e-25, 5618 píxeles x 500 iteraciones BigFloat).
                 if (result.escape.iteration < fallbackCap)
                 {
-                    --fallbackBudget;
+                    fallbackBudget.fetch_sub(1, std::memory_order_relaxed);
 
                     EscapeResult fallback = computeEscapeBigFloatFallback(
                         centerX, centerY, dcReal, dcImag, fallbackCap
@@ -1620,14 +1651,14 @@ namespace
 
             const int tileY = py / SA_TILE_SIZE;
 
-            for (int px = 0; px < width; ++px)
+            for (int px = colStart; px < colEnd; ++px)
             {
                 const double offsetX =
                     xMin + xRange * (static_cast<double>(px) / width);
 
                 double dcReal = 0.0;
                 double dcImag = 0.0;
-                rotation.apply(offsetX, offsetY, dcReal, dcImag);
+                toDc(offsetX, offsetY, dcReal, dcImag);
 
                 const int tileX = px / SA_TILE_SIZE;
                 const int skipIterations = skipGrid.at(tileX, tileY);
@@ -1663,7 +1694,7 @@ namespace
                         {
                             double sampleReal = 0.0;
                             double sampleImag = 0.0;
-                            rotation.apply(offsetX + dxStep * offset[0], offsetY + dyStep * offset[1], sampleReal, sampleImag);
+                            toDc(offsetX + dxStep * offset[0], offsetY + dyStep * offset[1], sampleReal, sampleImag);
 
                             const EscapeResult sample = resolvePixel(
                                 sampleReal, sampleImag, skipIterations
@@ -1686,76 +1717,98 @@ namespace
             }
         }
 
-        stats.interestingCount = localInterestingCount;
+        stats.interestingCount += localInterestingCount;
     }
 
-    // Reparte las filas de generatePerturbationRows entre hilos.
-    // No está templada como runGeneration porque este camino tiene
-    // parámetros propios (centerX/centerY en BigFloat, la órbita de
-    // referencia compartida) que no encajan en esa plantilla.
-    void runPerturbationGeneration(
-        const MandelbrotConfig& config,
-        const BigFloat& centerX,
-        const BigFloat& centerY,
-        const ReferenceOrbit& orbit,
-        const SkipGrid& skipGrid,
+    // Presupuesto de fallback: sin esto, un fotograma donde
+    // muchos píxeles necesiten recalcularse en BigFloat (cerca
+    // de una minicopia del conjunto, donde la perturbación
+    // falla más seguido) podía tardar decenas de segundos —
+    // cada píxel en BigFloat cuesta ~200x lo que uno normal.
+    // Una vez agotado el presupuesto del fotograma, se acepta el
+    // resultado aproximado de la perturbación en vez de pagar ese
+    // costo: alguna imprecisión puntual de color es preferible a
+    // que el screensaver se cuelgue.
+    constexpr double MAX_FALLBACK_FRACTION = 0.05;
+
+    // Reparte el fotograma entre hilos en tramos de una fila y hasta
+    // PARALLEL_SEGMENT_WIDTH píxeles, a demanda (un contador atómico):
+    // cada hilo toma el tramo siguiente apenas termina el suyo. Antes cada hilo recibía un bloque fijo de filas, y en
+    // zoom profundo las que cruzan una minicopia (píxeles interiores
+    // que llegan a maxIterations) cuestan muchísimo más que el
+    // resto: el fotograma tardaba lo que el hilo más cargado. Medido
+    // al final de la cadena EJS a 137x77 con 16 hilos: 4.3 a 6.2
+    // veces más lento que el reparto ideal.
+    // Con filas enteras de a una seguía en 2.5-4.4: a renderScale bajo
+    // hay pocas filas (77) y una sola fila cara ya marca el tiempo.
+    //
+    // rowsFn(row, colStart, colEnd, stats) calcula ese tramo y acumula
+    // en stats (de ese hilo). Una excepción adentro se guarda en
+    // partials[i] para relanzarla en el hilo que llamó a
+    // generateMandelbrot: sin capturarla, std::terminate mataría el
+    // proceso (las excepciones no cruzan el límite de un
+    // std::thread).
+    constexpr int PARALLEL_SEGMENT_WIDTH = 32;
+
+    template <typename RowsFn>
+    void runRowsInParallel(
+        int height,
+        int width,
         unsigned int threadCount,
-        std::vector<PixelData>& pixelBuffer,
         std::vector<PartialStats>& partials,
-        const std::atomic<bool>* cancelFlag
+        const std::atomic<bool>* cancelFlag,
+        const RowsFn& rowsFn
     )
     {
+        std::atomic<int> nextUnit{0};
+
+        const int segmentsPerRow = (width + PARALLEL_SEGMENT_WIDTH - 1) / PARALLEL_SEGMENT_WIDTH;
+        const int unitCount = height * segmentsPerRow;
+
+        const auto work = [&](unsigned int i)
+        {
+            try
+            {
+                for (int unit = nextUnit.fetch_add(1, std::memory_order_relaxed);
+                     unit < unitCount;
+                     unit = nextUnit.fetch_add(1, std::memory_order_relaxed))
+                {
+                    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed))
+                    {
+                        break;
+                    }
+
+                    const int row = unit / segmentsPerRow;
+                    const int colStart = (unit % segmentsPerRow) * PARALLEL_SEGMENT_WIDTH;
+                    const int colEnd = std::min(colStart + PARALLEL_SEGMENT_WIDTH, width);
+
+                    rowsFn(row, colStart, colEnd, partials[i]);
+                }
+            }
+            catch (const std::exception& e)
+            {
+                partials[i].failed = true;
+                partials[i].errorMessage = e.what();
+            }
+            catch (...)
+            {
+                partials[i].failed = true;
+                partials[i].errorMessage = "excepción desconocida";
+            }
+        };
+
         if (threadCount <= 1)
         {
-            generatePerturbationRows(
-                config, centerX, centerY, orbit, skipGrid, 0, config.height,
-                pixelBuffer, partials[0], cancelFlag
-            );
+            work(0);
             return;
         }
 
         std::vector<std::thread> workers;
         workers.reserve(threadCount);
 
-        const int rowsPerThread = config.height / static_cast<int>(threadCount);
-
-        int rowStart = 0;
-
         for (unsigned int i = 0; i < threadCount; ++i)
         {
-            const bool isLast = (i == threadCount - 1);
-
-            const int rowEnd = isLast
-                ? config.height
-                : rowStart + rowsPerThread;
-
-            // Ver el comentario equivalente en runGeneration: una
-            // excepción acá adentro sin capturar mataría todo el
-            // proceso vía std::terminate.
-            workers.emplace_back(
-                [&config, &centerX, &centerY, &orbit, &skipGrid, rowStart, rowEnd, &pixelBuffer, &partials, i, cancelFlag]()
-                {
-                    try
-                    {
-                        generatePerturbationRows(
-                            config, centerX, centerY, orbit, skipGrid, rowStart, rowEnd,
-                            pixelBuffer, partials[i], cancelFlag
-                        );
-                    }
-                    catch (const std::exception& e)
-                    {
-                        partials[i].failed = true;
-                        partials[i].errorMessage = e.what();
-                    }
-                    catch (...)
-                    {
-                        partials[i].failed = true;
-                        partials[i].errorMessage = "excepción desconocida";
-                    }
-                }
-            );
-
-            rowStart = rowEnd;
+            workers.emplace_back(work, i);
         }
 
         for (auto& worker : workers)
@@ -1764,10 +1817,40 @@ namespace
         }
     }
 
-    // Reparte las filas entre hilos y espera a que terminen.
-    // Templada sobre Coord para no duplicar la lógica de hilos
-    // entre el camino rápido (double) y el de precisión extendida
-    // (DoubleDouble).
+    // Camino de perturbación: centerX/centerY es la REFERENCIA (la
+    // órbita es la suya) y refOffset el del centro de la vista
+    // respecto de ella (ver MandelbrotConfig::referenceX).
+    void runPerturbationGeneration(
+        const MandelbrotConfig& config,
+        const BigFloat& centerX,
+        const BigFloat& centerY,
+        double refOffsetReal,
+        double refOffsetImag,
+        const ReferenceOrbit& orbit,
+        const SkipGrid& skipGrid,
+        unsigned int threadCount,
+        std::vector<PixelData>& pixelBuffer,
+        std::vector<PartialStats>& partials,
+        const std::atomic<bool>* cancelFlag
+    )
+    {
+        std::atomic<int64_t> fallbackBudget{static_cast<int64_t>(
+            static_cast<double>(config.width) * config.height * MAX_FALLBACK_FRACTION
+        )};
+
+        runRowsInParallel(
+            config.height, config.width, threadCount, partials, cancelFlag,
+            [&](int row, int colStart, int colEnd, PartialStats& stats)
+            {
+                generatePerturbationRows(
+                    config, centerX, centerY, orbit, skipGrid, row, row + 1, colStart, colEnd,
+                    refOffsetReal, refOffsetImag, fallbackBudget, pixelBuffer, stats, cancelFlag
+                );
+            }
+        );
+    }
+
+    // Camino directo, templado sobre Coord (double o DoubleDouble).
     template <typename Coord>
     void runGeneration(
         const MandelbrotConfig& config,
@@ -1779,66 +1862,15 @@ namespace
         const std::atomic<bool>* cancelFlag
     )
     {
-        if (threadCount <= 1)
-        {
-            generateRows<Coord>(
-                config, centerX, centerY, 0, config.height, pixelBuffer, partials[0], cancelFlag
-            );
-            return;
-        }
-
-        std::vector<std::thread> workers;
-        workers.reserve(threadCount);
-
-        const int rowsPerThread = config.height / static_cast<int>(threadCount);
-
-        int rowStart = 0;
-
-        for (unsigned int i = 0; i < threadCount; ++i)
-        {
-            const bool isLast = (i == threadCount - 1);
-
-            const int rowEnd = isLast
-                ? config.height
-                : rowStart + rowsPerThread;
-
-            // Envuelta en try/catch: una excepción que escape de
-            // generateRows acá adentro terminaría todo el proceso
-            // vía std::terminate antes de que runGeneration pueda
-            // hacer nada (las excepciones no cruzan el límite de un
-            // std::thread). Se captura y se guarda en partials[i]
-            // para relanzarla ya en el hilo que llamó a
-            // generateMandelbrot, donde sí se puede atrapar.
-            workers.emplace_back(
-                [&config, &centerX, &centerY, rowStart, rowEnd, &pixelBuffer, &partials, i, cancelFlag]()
-                {
-                    try
-                    {
-                        generateRows<Coord>(
-                            config, centerX, centerY, rowStart, rowEnd,
-                            pixelBuffer, partials[i], cancelFlag
-                        );
-                    }
-                    catch (const std::exception& e)
-                    {
-                        partials[i].failed = true;
-                        partials[i].errorMessage = e.what();
-                    }
-                    catch (...)
-                    {
-                        partials[i].failed = true;
-                        partials[i].errorMessage = "excepción desconocida";
-                    }
-                }
-            );
-
-            rowStart = rowEnd;
-        }
-
-        for (auto& worker : workers)
-        {
-            worker.join();
-        }
+        runRowsInParallel(
+            config.height, config.width, threadCount, partials, cancelFlag,
+            [&](int row, int colStart, int colEnd, PartialStats& stats)
+            {
+                generateRows<Coord>(
+                    config, centerX, centerY, row, row + 1, colStart, colEnd, pixelBuffer, stats, cancelFlag
+                );
+            }
+        );
     }
 
     // Segunda pasada, de vuelta en un solo hilo (barata: solo
@@ -2362,6 +2394,8 @@ MandelbrotResult generateMandelbrot(
 
     std::vector<PartialStats> partials(threadCount);
 
+    double referenceSeconds = 0.0;
+
     if (config.scale < EXTENDED_PRECISION_THRESHOLD)
     {
         // Teoría de perturbación en vez de DoubleDouble puro por
@@ -2372,8 +2406,26 @@ MandelbrotResult generateMandelbrot(
         // tiene techo de profundidad real (BigFloat tiene ~462
         // dígitos decimales de margen) y es más rápido que el
         // camino DoubleDouble anterior en vez de más lento.
-        const BigFloat& centerX = config.centerX;
-        const BigFloat& centerY = config.centerY;
+        // Referencia de la perturbación: la pedida si queda cerca de
+        // la vista, si no el centro (ver MandelbrotConfig::referenceX).
+        BigFloat centerX = config.centerX;
+        BigFloat centerY = config.centerY;
+        double refOffsetReal = 0.0;
+        double refOffsetImag = 0.0;
+
+        if (config.hasReference)
+        {
+            const double offsetReal = (config.centerX - config.referenceX).toDouble();
+            const double offsetImag = (config.centerY - config.referenceY).toDouble();
+
+            if (std::hypot(offsetReal, offsetImag) <= REFERENCE_MAX_OFFSET_SCALES * config.scale)
+            {
+                centerX = config.referenceX;
+                centerY = config.referenceY;
+                refOffsetReal = offsetReal;
+                refOffsetImag = offsetImag;
+            }
+        }
 
         // Vive para toda la duración del proceso, no por llamada:
         // es lo que le permite reconocer que el centro no cambió
@@ -2381,9 +2433,15 @@ MandelbrotResult generateMandelbrot(
         // recalcular (ver ReferenceOrbitCache).
         static ReferenceOrbitCache referenceOrbitCache;
 
+        const auto referenceStart = std::chrono::steady_clock::now();
+
         const ReferenceOrbit& orbit = referenceOrbitCache.getOrbit(
             centerX, centerY, config.maxIterations
         );
+
+        referenceSeconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - referenceStart
+        ).count();
 
         // Un salto por tile en vez de uno solo para todo el
         // fotograma (ver "Salto de SA por tile" junto a
@@ -2392,11 +2450,12 @@ MandelbrotResult generateMandelbrot(
         // de Taylor sigue siendo válida bastante más allá del salto
         // compartido que se usaba antes.
         const SkipGrid skipGrid = buildSkipGrid(
-            orbit, config.width, config.height, config.scale, config.maxIterations
+            orbit, config.width, config.height, config.scale, config.maxIterations,
+            std::hypot(refOffsetReal, refOffsetImag)
         );
 
         runPerturbationGeneration(
-            config, centerX, centerY, orbit, skipGrid,
+            config, centerX, centerY, refOffsetReal, refOffsetImag, orbit, skipGrid,
             threadCount, pixelBuffer, partials, cancelFlag
         );
     }
@@ -2446,7 +2505,8 @@ MandelbrotResult generateMandelbrot(
     {
         std::move(pixels),
         static_cast<double>(totalInteresting) / totalPixels,
-        rawMinInteresting
+        rawMinInteresting,
+        referenceSeconds
     };
 }
 

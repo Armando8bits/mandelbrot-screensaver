@@ -42,6 +42,18 @@ struct MandelbrotConfig
     // entero sin que la imagen gire (ver main.cpp).
     double rotation = 0.0;
 
+    // Punto de referencia de la perturbación (zoom profundo): la
+    // órbita en BigFloat se calcula en este punto y no en el centro.
+    // No hace falta que sea el centro, solo que quede cerca de la
+    // vista. Con el centro moviéndose (las transiciones entre
+    // eslabones de main.cpp), una referencia fija en el destino
+    // evita recalcular la órbita entera en cada cuadro: medido al
+    // final de EJS, 40-170 ms por cuadro. Si queda lejos de la vista
+    // (más de REFERENCE_MAX_OFFSET_SCALES escalas del centro), se usa
+    // el centro.
+    bool hasReference = false;
+    BigFloat referenceX{};
+    BigFloat referenceY{};
 };
 
 struct MandelbrotResult
@@ -63,6 +75,12 @@ struct MandelbrotResult
     // en negro; con 3 veces ese mínimo, ~1%. main.cpp lo usa como
     // piso de maxIterations.
     double minEscapeIteration = 0.0;
+
+    // Parte del cómputo que se fue en extender la órbita de
+    // referencia (BigFloat). Es un costo de una vez por punto de
+    // referencia y no depende de la resolución: main.cpp lo descuenta
+    // al ajustar renderScale.
+    double referenceSeconds = 0.0;
 };
 
 // cancelFlag es opcional: si no es null y se pone en true a mitad

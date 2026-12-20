@@ -1636,7 +1636,15 @@ int main(int argc, char** argv)
             scale,
             maxIterations,
             allowSupersampling,
-            viewRotation
+            viewRotation,
+
+            // Referencia de la perturbación en el destino de la
+            // transición, que nunca sale de pantalla (ver
+            // waypointBlend): la órbita se calcula una vez por
+            // eslabón en vez de en cada cuadro de la transición.
+            true,
+            waypointTargetX,
+            waypointTargetY
         };
 
         // Publica la configuración deseada para este instante (el
@@ -1671,7 +1679,16 @@ int main(int argc, char** argv)
                 );
             }
 
-            if (frame.computeSeconds > TARGET_FRAME_SECONDS)
+            // Sin la órbita de referencia (ver
+            // MandelbrotResult::referenceSeconds): se paga una vez por
+            // eslabón (50-170 ms en zoom profundo) y no depende de la
+            // resolución. Contada, cada eslabón nuevo pasaba el doble
+            // del presupuesto y bajaba renderScale de golpe, que
+            // después volvía a subir de a un paso.
+            const double pixelSeconds =
+                std::max(0.0, frame.computeSeconds - frame.result.referenceSeconds);
+
+            if (pixelSeconds > TARGET_FRAME_SECONDS)
             {
                 // El costo por píxel escala aproximadamente con
                 // renderScale², así que corregimos con la raíz
@@ -1681,12 +1698,12 @@ int main(int argc, char** argv)
                 // tardar decenas de fotogramas en converger con un
                 // recorte fijo del 10%.
                 const double correction =
-                    std::sqrt(TARGET_FRAME_SECONDS / frame.computeSeconds);
+                    std::sqrt(TARGET_FRAME_SECONDS / pixelSeconds);
 
                 underBudgetFrames = 0;
                 ++overBudgetFrames;
 
-                if (frame.computeSeconds > 2.0 * TARGET_FRAME_SECONDS ||
+                if (pixelSeconds > 2.0 * TARGET_FRAME_SECONDS ||
                     overBudgetFrames >= RENDER_SCALE_DOWN_HOLD_FRAMES)
                 {
                     overBudgetFrames = 0;
@@ -1697,7 +1714,7 @@ int main(int argc, char** argv)
                     );
                 }
             }
-            else if (frame.computeSeconds < TARGET_FRAME_SECONDS * 0.5)
+            else if (pixelSeconds < TARGET_FRAME_SECONDS * 0.5)
             {
                 overBudgetFrames = 0;
 

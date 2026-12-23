@@ -54,6 +54,12 @@ struct MandelbrotConfig
     bool hasReference = false;
     BigFloat referenceX{};
     BigFloat referenceY{};
+
+    // Máximo de hilos de cálculo; 0 usa todos los núcleos. La vista
+    // previa del selector de protectores de Windows (main.cpp, /p)
+    // usa pocos: el recuadro es diminuto y el diálogo puede quedar
+    // abierto mucho rato.
+    unsigned int maxThreads = 0;
 };
 
 struct MandelbrotResult

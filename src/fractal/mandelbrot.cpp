@@ -2415,8 +2415,9 @@ MandelbrotResult generateMandelbrot(
     // --------------------------------------------------------
 
     const unsigned int hwThreads = std::thread::hardware_concurrency();
+    const unsigned int availableThreads = hwThreads == 0 ? 4u : hwThreads;
     const unsigned int threadCount = std::clamp(
-        hwThreads == 0 ? 4u : hwThreads,
+        config.maxThreads > 0 ? std::min(config.maxThreads, availableThreads) : availableThreads,
         1u,
         static_cast<unsigned int>(config.height)
     );

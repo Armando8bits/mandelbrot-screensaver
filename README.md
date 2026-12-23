@@ -45,7 +45,7 @@ build\FractalScreensaver.exe /s
 
 It opens full screen on the primary monitor and closes on any key press, mouse click or mouse movement.
 
-`/s` is the argument Windows uses to launch screensavers; the program also starts without it. With `/p` (preview) or `/c` (settings) it exits immediately without opening a window: it has no preview and no options.
+`/s` is the argument Windows uses to launch screensavers; the program also starts without it. Windows also uses `/p <window>` to draw the preview inside the selector's sample box: there the mouse doesn't close it, the zoom and coordinate text is hidden, and it uses only 2 compute threads. It exits on its own when the dialog closes or another screensaver is picked. With `/c` (settings) it exits immediately, since it has no options.
 
 ### Installing it as a screensaver
 
@@ -55,7 +55,7 @@ Windows recognizes a screensaver by its `.scr` extension. From a `cmd` opened **
 copy build\FractalScreensaver.exe %SystemRoot%\System32\FractalScreensaver.scr
 ```
 
-Then pick it under *Settings → Personalization → Lock screen → Screen saver*. Since it has no preview, the sample box stays black.
+Then pick it under *Settings → Personalization → Lock screen → Screen saver*, where the sample box already shows it running.
 
 ## Contributing
 

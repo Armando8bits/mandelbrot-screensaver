@@ -1,13 +1,27 @@
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <future>
 #include <iostream>
@@ -145,6 +159,12 @@ namespace
     // bajar lo suficiente en esos tramos puntuales y volver a subir
     // en cuanto la zona se vuelve más liviana.
     constexpr double MIN_RENDER_SCALE = 0.1;
+
+    // Hilos de cálculo en la vista previa (/p). El recuadro del
+    // selector tiene ~150x110 píxeles y el diálogo puede quedar
+    // abierto mucho rato: con 2 hilos la máquina no se calienta ni
+    // hace ruido, y renderScale compensa en el zoom profundo.
+    constexpr unsigned int PREVIEW_MAX_THREADS = 2;
 
     // Estabilidad de renderScale: cada cambio de resolución mueve la
     // rejilla de muestreo y los píxeles cerca del borde cambian de
@@ -920,24 +940,71 @@ int main(int argc, char** argv)
     logError("--- Arrancando FractalScreensaver ---");
 
     // --------------------------------------------------------
-    // Argumentos al estilo de los screensavers de Windows.
+    // Argumentos al estilo de los screensavers de Windows:
     //
-    // No implementamos vista previa incrustada (/p) ni diálogo
-    // de configuración (/c); simplemente evitamos abrir una
-    // ventana de pantalla completa cuando el sistema los invoca
-    // para no interferir con el selector de protectores.
+    //   /s          pantalla completa (también sin argumentos).
+    //   /p <hwnd>   vista previa dentro del recuadro del selector
+    //               de protectores; Windows pasa la ventana de ese
+    //               recuadro como número, a veces como "/p:<hwnd>".
+    //   /c          diálogo de configuración: no hay opciones, así
+    //               que sale sin abrir nada.
     // --------------------------------------------------------
+
+#ifdef _WIN32
+    HWND previewParent = nullptr;
+#endif
+    bool previewMode = false;
 
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
 
-        if (arg.size() >= 2 && arg[0] == '/' &&
-            (arg[1] == 'p' || arg[1] == 'P' ||
-             arg[1] == 'c' || arg[1] == 'C'))
+        if (arg.size() < 2 || (arg[0] != '/' && arg[0] != '-'))
+        {
+            continue;
+        }
+
+        const char option = static_cast<char>(std::tolower(static_cast<unsigned char>(arg[1])));
+
+        if (option == 'c')
         {
             return 0;
         }
+
+        if (option == 'p')
+        {
+            std::string handleText;
+
+            if (arg.size() > 3 && arg[2] == ':')
+            {
+                handleText = arg.substr(3);
+            }
+            else if (i + 1 < argc)
+            {
+                handleText = argv[++i];
+            }
+
+#ifdef _WIN32
+            previewParent = reinterpret_cast<HWND>(
+                static_cast<uintptr_t>(std::strtoull(handleText.c_str(), nullptr, 10))
+            );
+
+            if (previewParent == nullptr || !IsWindow(previewParent))
+            {
+                logError("Vista previa: ventana inválida '" + handleText + "'.");
+                return 0;
+            }
+
+            previewMode = true;
+#else
+            return 0;
+#endif
+        }
+    }
+
+    if (previewMode)
+    {
+        logError("Modo vista previa.");
     }
 
     // --------------------------------------------------------
@@ -959,24 +1026,59 @@ int main(int argc, char** argv)
     // Crear ventana
     // --------------------------------------------------------
 
-    GLFWmonitor* monitor = glfwGetPrimaryMonitor();
+    GLFWwindow* window = nullptr;
 
-    const GLFWvidmode* mode = glfwGetVideoMode(monitor);
-
-    if (!mode)
+#ifdef _WIN32
+    if (previewMode)
     {
-        std::cerr << "Error: no se pudo obtener el monitor\n";
-        glfwTerminate();
-        return -1;
-    }
+        // GLFW no sabe crear una ventana hija de otra: se crea
+        // oculta y sin borde del tamaño del recuadro, y después se
+        // la convierte en hija con Win32 (estilo WS_CHILD antes de
+        // SetParent, como pide la documentación de SetParent).
+        RECT parentRect{};
+        GetClientRect(previewParent, &parentRect);
+        const int previewWidth = std::max(1, static_cast<int>(parentRect.right - parentRect.left));
+        const int previewHeight = std::max(1, static_cast<int>(parentRect.bottom - parentRect.top));
 
-    GLFWwindow* window = glfwCreateWindow(
-        mode->width,
-        mode->height,
-        "Fractal Screensaver",
-        monitor,
-        nullptr
-    );
+        glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
+
+        window = glfwCreateWindow(previewWidth, previewHeight, "Fractal Screensaver", nullptr, nullptr);
+
+        if (window)
+        {
+            const HWND hwnd = glfwGetWin32Window(window);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
+            SetParent(hwnd, previewParent);
+            SetWindowPos(
+                hwnd, nullptr, 0, 0, previewWidth, previewHeight,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW
+            );
+        }
+    }
+    else
+#endif
+    {
+        GLFWmonitor* monitor = glfwGetPrimaryMonitor();
+
+        const GLFWvidmode* mode = glfwGetVideoMode(monitor);
+
+        if (!mode)
+        {
+            std::cerr << "Error: no se pudo obtener el monitor\n";
+            glfwTerminate();
+            return -1;
+        }
+
+        window = glfwCreateWindow(
+            mode->width,
+            mode->height,
+            "Fractal Screensaver",
+            monitor,
+            nullptr
+        );
+    }
 
     if (!window)
     {
@@ -984,6 +1086,18 @@ int main(int argc, char** argv)
         glfwTerminate();
         return -1;
     }
+
+    // En la vista previa el proceso termina cuando Windows cierra el
+    // recuadro (al elegir otro protector o cerrar el diálogo): eso
+    // destruye también la ventana hija, así que se vigila al padre.
+    const auto previewClosed = [&]()
+    {
+#ifdef _WIN32
+        return previewMode && !IsWindow(previewParent);
+#else
+        return false;
+#endif
+    };
 
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
@@ -1029,11 +1143,17 @@ int main(int argc, char** argv)
     state.ignoreMovementUntil = glfwGetTime() + STARTUP_MOVEMENT_GRACE_SECONDS;
 
     glfwSetWindowUserPointer(window, &state);
-    glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_HIDDEN);
 
-    glfwSetKeyCallback(window, onKey);
-    glfwSetMouseButtonCallback(window, onMouseButton);
-    glfwSetCursorPosCallback(window, onCursorPos);
+    // En la vista previa el mouse pasa por encima del recuadro sin
+    // que eso signifique nada: ni se oculta el cursor ni se sale.
+    if (!previewMode)
+    {
+        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_HIDDEN);
+
+        glfwSetKeyCallback(window, onKey);
+        glfwSetMouseButtonCallback(window, onMouseButton);
+        glfwSetCursorPosCallback(window, onCursorPos);
+    }
 
     // --------------------------------------------------------
     // Fractal y renderer
@@ -1275,6 +1395,11 @@ int main(int argc, char** argv)
     while (!glfwWindowShouldClose(window) && !state.exitRequested)
     {
         glfwPollEvents();
+
+        if (previewClosed())
+        {
+            break;
+        }
 
         const double now = glfwGetTime();
         const double dt = now - lastTime;
@@ -1658,7 +1783,9 @@ int main(int argc, char** argv)
             // eslabón en vez de en cada cuadro de la transición.
             true,
             waypointTargetX,
-            waypointTargetY
+            waypointTargetY,
+
+            previewMode ? PREVIEW_MAX_THREADS : 0u
         };
 
         // Publica la configuración deseada para este instante (el
@@ -1872,8 +1999,11 @@ int main(int argc, char** argv)
         const double previousZoomFactor =
             transitionFrameScale > 0.0 ? std::max(1.0, transitionFrameScale / displayedScale) : 1.0;
 
+        // Sin HUD en la vista previa: en un recuadro de ~150 px el
+        // texto taparía casi todo el fractal.
         renderer.render(
-            transitionBlend, static_cast<float>(zoomFactor), zoomText, coordText,
+            transitionBlend, static_cast<float>(zoomFactor),
+            previewMode ? "" : zoomText, previewMode ? "" : coordText,
             static_cast<float>(previousZoomFactor)
         );
 
@@ -1884,6 +2014,7 @@ int main(int argc, char** argv)
         std::string("Bucle principal terminado. glfwWindowShouldClose=")
         + (glfwWindowShouldClose(window) ? "true" : "false")
         + ", exitRequested=" + (state.exitRequested ? "true" : "false")
+        + ", vistaPreviaCerrada=" + (previewClosed() ? "true" : "false")
     );
 
     // --------------------------------------------------------

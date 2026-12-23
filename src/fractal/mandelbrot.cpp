@@ -11,6 +11,16 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <vector>
 
 
@@ -1750,6 +1760,21 @@ namespace
     // std::thread).
     constexpr int PARALLEL_SEGMENT_WIDTH = 32;
 
+    // Prioridad de los hilos de cálculo: un poco por debajo de la
+    // normal. Son tantos como procesadores lógicos; a la misma
+    // prioridad que el hilo principal (el que dibuja y anima el zoom
+    // digital), este esperaba turno y el bucle se trababa mientras
+    // durara un cuadro caro. Medido en vivo con el presupuesto de
+    // 1/12 s: vueltas de hasta 93 ms (con 1/30 s, hasta 46 ms). Con
+    // menos prioridad el principal pasa primero cuando lo necesita,
+    // que es poco tiempo, y el cálculo usa el resto.
+    void lowerCurrentThreadPriority()
+    {
+#ifdef _WIN32
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+    }
+
     template <typename RowsFn>
     void runRowsInParallel(
         int height,
@@ -1808,7 +1833,11 @@ namespace
 
         for (unsigned int i = 0; i < threadCount; ++i)
         {
-            workers.emplace_back(work, i);
+            workers.emplace_back([&work, i]
+            {
+                lowerCurrentThreadPriority();
+                work(i);
+            });
         }
 
         for (auto& worker : workers)

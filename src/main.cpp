@@ -108,7 +108,16 @@ namespace
     // es el margen de seguridad contra un salto brusco de densidad
     // de estructura; 1/30s da ~30x de margen bajo el techo de ~1s,
     // suficiente para absorber esos saltos. Revertido.
-    constexpr double TARGET_FRAME_SECONDS = 1.0 / 30.0;
+    //
+    // Subido después a 1/12 s: en zoom profundo renderScale quedaba
+    // clavado en el mínimo (0.10 a 1366x768, ~137x77 píxeles) porque
+    // ni así un cuadro entraba en 33 ms. Con 83 ms la resolución sube
+    // ~1.5 veces en esos tramos, y el zoom digital cubre el 7.5% que
+    // avanza la cámara entre un resultado y el siguiente. El margen
+    // contra saltos de densidad es menor (12x bajo el techo de ~1 s en
+    // vez de 30x); lo sigue acotando la corrección inmediata cuando un
+    // cuadro pasa el doble del presupuesto (ver más abajo).
+    constexpr double TARGET_FRAME_SECONDS = 1.0 / 12.0;
 
     // El cálculo del fractal corre en un hilo de fondo (ver
     // FractalWorker más abajo), así que un fotograma caro ya no
@@ -145,7 +154,12 @@ namespace
     // solo tras un tramo sostenido por debajo de la mitad. Los
     // fotogramas intermedios no lo cambian.
     constexpr int RENDER_SCALE_DOWN_HOLD_FRAMES = 3;
-    constexpr int RENDER_SCALE_UP_HOLD_FRAMES = 15;
+    //
+    // La subida espera 8 fotogramas por debajo de la mitad del
+    // presupuesto, a lo sumo ~0.33 s con el presupuesto de 1/12 s
+    // (antes eran 15, a lo sumo ~0.25 s con 1/30 s): con 15 cada paso
+    // de subida tardaría más del doble en tiempo real.
+    constexpr int RENDER_SCALE_UP_HOLD_FRAMES = 8;
     constexpr double RENDER_SCALE_UP_STEP = 1.03;
 
     // Por debajo de este renderScale se desactiva el supersampleo

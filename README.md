@@ -2,31 +2,60 @@
 
 # Fractal Screensaver
 
-An infinite-zoom screensaver on the Mandelbrot set, written in C++ with OpenGL/GLFW.
+An infinite-zoom Windows screensaver on the Mandelbrot set, written in C++ with OpenGL/GLFW.
 
-## Building and running
+## What it does
 
-After any change under `src/`, rebuilding requires the MSVC compiler loaded into the environment (otherwise `cl.exe` can't even find the standard headers). The simplest way is to open **"x64 Native Tools Command Prompt for VS 18"** from the Windows Start menu and, from `c/`, run:
+- **Endless zoom:** the camera zooms toward points of interest taken from public sources (see [Fractal coordinates](#fractal-coordinates)). When it reaches a mini copy of the set, it swaps it for the whole set with a crossfade and keeps zooming, so the zoom never has to restart.
+- **Deep precision:** past a scale of `2e-8` a `double` is no longer enough. From there on each pixel is computed by perturbation around a reference orbit in extended precision (`src/fractal/bigfloat.hpp`).
+- **Adaptive resolution:** each frame gets 1/12 s to compute. Resolution goes up or down to meet that budget, and between frames a digital zoom keeps the motion smooth. The work is spread across every CPU core at low priority, so the animation doesn't stutter.
+- **Diagnostics:** any error or exit reason is written to `fractal_screensaver_error.log`, in the folder it was run from.
 
+## Requirements
+
+- Windows 10 or 11 with a graphics card that supports OpenGL 3.3.
+- Visual Studio 2022 or later with the **"Desktop development with C++"** workload. It includes the MSVC compiler, CMake and Ninja.
+- Git and an internet connection the first time, to download GLFW and GLEW.
+
+## Building
+
+The MSVC compiler has to be loaded into the environment; otherwise `cl.exe` can't even find the standard headers. From a regular `cmd`, in `c/`, the full command is:
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" && cmake --build build
 ```
-cmake --build build
+
+The path to `vcvars64.bat` depends on your Visual Studio install: the edition may be `Community` or `Professional` instead of `Enterprise`, and the version may be `2022` instead of `18`. Alternatively, open **"x64 Native Tools Command Prompt"** from the Windows Start menu, which already has the environment loaded, and run just `cmake --build build`.
+
+The first time, or if `build/` was deleted, configure first. This step downloads GLFW and GLEW:
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" && cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 ```
 
-From a regular terminal (without that environment loaded), load `vcvars64.bat` first in the same command:
+Without `-DCMAKE_BUILD_TYPE=Release` the program is built without optimizations and deep zoom shows much lower resolution.
 
+## Running
+
+From `cmd`, in `c/`:
+
+```bat
+build\FractalScreensaver.exe /s
 ```
-"C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" && cmake --build build
+
+It opens full screen on the primary monitor and closes on any key press, mouse click or mouse movement.
+
+`/s` is the argument Windows uses to launch screensavers; the program also starts without it. With `/p` (preview) or `/c` (settings) it exits immediately without opening a window: it has no preview and no options.
+
+### Installing it as a screensaver
+
+Windows recognizes a screensaver by its `.scr` extension. From a `cmd` opened **as administrator**, in `c/`:
+
+```bat
+copy build\FractalScreensaver.exe %SystemRoot%\System32\FractalScreensaver.scr
 ```
 
-(The path to `vcvars64.bat` depends on which Visual Studio edition is installed — it may be `Community`, `Professional`, or `Enterprise` instead of `Enterprise`, and the version number may not be `18`.)
-
-If `build/` doesn't exist yet (first time, or it was deleted), configure it first with `cmake -B build` — that downloads GLFW/GLEW via `FetchContent`, so it needs an internet connection the first time.
-
-To run it:
-
-```
-build\FractalScreensaver.exe
-```
+Then pick it under *Settings → Personalization → Lock screen → Screen saver*. Since it has no preview, the sample box stays black.
 
 ## Contributing
 
@@ -41,7 +70,7 @@ A pull request or an issue on GitHub is the best place for any of these.
 
 ## Fractal coordinates
 
-The points of interest in `src/main.cpp` (the `TARGETS` array) weren't written from memory: they were taken from verifiable public sources, to avoid an imprecise coordinate steering the camera into a featureless area during deep zoom. Each target is actually a **chain of waypoints** (`chain`): as the zoom approaches a coordinate's verified precision limit, it moves on to the next one, already confirmed by the same source for that same location (not calculated or guessed). The threshold (`threshold`) of each target's last link also acts as that target's safe zoom limit: once the zoom falls below it, it moves on to the next point in `TARGETS`.
+The points of interest in `src/main.cpp` (the `TARGETS` array) weren't written from memory: they were taken from verifiable public sources, to avoid an imprecise coordinate steering the camera into a featureless area during deep zoom. Each target is actually a **chain of waypoints** (`chain`): as the zoom approaches a coordinate's verified precision limit, it moves on to the next one, already confirmed by the same source for that same location (not calculated or guessed). The threshold (`threshold`) of each target's last link also acts as that target's safe zoom limit. On that last link the renderer looks for a mini copy in view: if it finds one, the camera zooms into it and swaps it for the whole set; if none shows up before the limit, or the area turns featureless, it moves on to the next point in `TARGETS`.
 
 **Rule:** `minScale`/`threshold` never goes deeper than the magnification the source explicitly documents. If the source gives no magnification at all, the point is treated as "panoramic" (`minScale = 0.1`): it adds general shape variety, but isn't pushed into deep zoom, because there's nothing backing up that the coordinate stays accurate beyond that.
 

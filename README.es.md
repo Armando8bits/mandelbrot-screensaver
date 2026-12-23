@@ -2,31 +2,60 @@
 
 # Fractal Screensaver
 
-Protector de pantalla de zoom infinito sobre el conjunto de Mandelbrot, en C++ con OpenGL/GLFW.
+Protector de pantalla para Windows con zoom infinito sobre el conjunto de Mandelbrot, en C++ con OpenGL/GLFW.
 
-## Compilar y ejecutar
+## Qué hace
 
-Después de cualquier cambio en `src/`, para volver a compilar hace falta el compilador de MSVC cargado en el entorno (si no, `cl.exe` no encuentra ni los headers estándar). La forma más simple es abrir **"x64 Native Tools Command Prompt for VS 18"** desde el menú de Windows y correr, parado en `c/`:
+- **Zoom sin fin:** la cámara se acerca a puntos de interés tomados de fuentes públicas (ver [Coordenadas del fractal](#coordenadas-del-fractal)). Cuando llega a una minicopia del conjunto, la reemplaza por el conjunto entero con un fundido y sigue acercándose. Así el zoom no tiene que reiniciarse.
+- **Precisión profunda:** pasado `2e-8` de escala, un `double` ya no alcanza. A partir de ahí cada píxel se calcula por perturbación sobre una órbita de referencia en precisión extendida (`src/fractal/bigfloat.hpp`).
+- **Resolución adaptativa:** cada cuadro tiene 1/12 s para calcularse. La resolución sube o baja para cumplir ese tiempo, y entre cuadro y cuadro un zoom digital mantiene el movimiento suave. El cálculo se reparte entre todos los núcleos del procesador con prioridad baja, para que la animación no dé tirones.
+- **Diagnóstico:** cualquier error o motivo de salida se anota en `fractal_screensaver_error.log`, en la carpeta desde la que se ejecutó.
 
+## Requisitos
+
+- Windows 10 u 11 con una placa de video que soporte OpenGL 3.3.
+- Visual Studio 2022 o posterior con la carga de trabajo **"Desarrollo para el escritorio con C++"**. Trae el compilador MSVC, CMake y Ninja.
+- Git y conexión a internet la primera vez, para descargar GLFW y GLEW.
+
+## Compilar
+
+El compilador de MSVC tiene que estar cargado en el entorno; si no, `cl.exe` no encuentra ni los headers estándar. Desde un `cmd` común, parado en `c/`, el comando completo es:
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" && cmake --build build
 ```
-cmake --build build
+
+La ruta de `vcvars64.bat` depende de la instalación de Visual Studio: la edición puede ser `Community` o `Professional` en vez de `Enterprise`, y la versión puede ser `2022` en vez de `18`. Otra opción es abrir **"x64 Native Tools Command Prompt"** desde el menú de Windows, que ya tiene el entorno cargado, y correr solo `cmake --build build`.
+
+La primera vez, o si se borró `build/`, hay que configurar antes. Este paso descarga GLFW y GLEW:
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" && cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 ```
 
-Desde una terminal normal (sin ese entorno cargado), cargar `vcvars64.bat` primero en el mismo comando:
+Sin `-DCMAKE_BUILD_TYPE=Release` el programa queda compilado sin optimizaciones y el zoom profundo se ve con mucha menos resolución.
 
+## Ejecutar
+
+Desde `cmd`, parado en `c/`:
+
+```bat
+build\FractalScreensaver.exe /s
 ```
-"C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" && cmake --build build
+
+Abre en pantalla completa en el monitor principal. Se cierra al tocar una tecla, hacer clic o mover el mouse.
+
+`/s` es el argumento con el que Windows lanza los protectores de pantalla; el programa también arranca sin él. Con `/p` (vista previa) o `/c` (configuración) sale enseguida sin abrir ventana: no tiene vista previa ni opciones.
+
+### Instalarlo como protector de pantalla
+
+Windows reconoce un protector de pantalla por la extensión `.scr`. Desde un `cmd` abierto **como administrador**, parado en `c/`:
+
+```bat
+copy build\FractalScreensaver.exe %SystemRoot%\System32\FractalScreensaver.scr
 ```
 
-(La ruta de `vcvars64.bat` depende de la edición de Visual Studio instalada — puede ser `Community`, `Professional` o `Enterprise` en vez de `Enterprise`, y el número de versión puede no ser `18`.)
-
-Si `build/` no existe todavía (primera vez, o se borró), configurar antes con `cmake -B build` — eso descarga GLFW/GLEW vía `FetchContent`, así que necesita conexión a internet la primera vez.
-
-Para ejecutarlo:
-
-```
-build\FractalScreensaver.exe
-```
+Después se elige en *Configuración → Personalización → Pantalla de bloqueo → Protector de pantalla*. Como no tiene vista previa, el recuadro de muestra queda en negro.
 
 ## Contribuciones
 
@@ -41,7 +70,7 @@ Un pull request o un issue en GitHub es el mejor lugar para cualquiera de estas.
 
 ## Coordenadas del fractal
 
-Los puntos de interés en `src/main.cpp` (arreglo `TARGETS`) no fueron escritos de memoria: se tomaron de fuentes públicas verificables, para evitar que una coordenada imprecisa desvíe la cámara hacia una zona sin estructura al hacer zoom profundo. Cada objetivo es en realidad una **cadena de waypoints** (`chain`): a medida que el zoom se acerca al límite de precisión verificado de una coordenada, se pasa a la siguiente, ya confirmada por la misma fuente para ese mismo lugar (no calculada ni adivinada). El umbral (`threshold`) del último eslabón de cada objetivo es, además, el límite de zoom seguro: al caer por debajo, se pasa al siguiente punto de `TARGETS`.
+Los puntos de interés en `src/main.cpp` (arreglo `TARGETS`) no fueron escritos de memoria: se tomaron de fuentes públicas verificables, para evitar que una coordenada imprecisa desvíe la cámara hacia una zona sin estructura al hacer zoom profundo. Cada objetivo es en realidad una **cadena de waypoints** (`chain`): a medida que el zoom se acerca al límite de precisión verificado de una coordenada, se pasa a la siguiente, ya confirmada por la misma fuente para ese mismo lugar (no calculada ni adivinada). El umbral (`threshold`) del último eslabón de cada objetivo es, además, el límite de zoom seguro. En ese último eslabón se busca una minicopia en la vista: si aparece, la cámara se acerca a ella y la cambia por el conjunto entero; si no aparece antes del límite, o la zona se vuelve aburrida, se pasa al siguiente punto de `TARGETS`.
 
 **Regla:** `minScale`/`threshold` nunca va más profundo que la magnificación que la fuente documenta explícitamente. Si la fuente no da ninguna magnificación, el punto se trata como "panorámico" (`minScale = 0.1`): da variedad de forma general, pero no se le exige zoom profundo porque no hay nada que respalde que la coordenada siga siendo precisa más allá de eso.
 

@@ -1,2 +1,5 @@
 build/
+
+# Registros de ejecución (fractal_screensaver_error.log y cualquier otro),
+# en cualquier carpeta.
 *.log

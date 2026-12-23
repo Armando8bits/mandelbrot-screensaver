@@ -35,6 +35,8 @@ call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\
 
 Sin `-DCMAKE_BUILD_TYPE=Release` el programa queda compilado sin optimizaciones y el zoom profundo se ve con mucha menos resolución.
 
+Para diagnóstico, una compilación con `-DCMAKE_BUILD_TYPE=Debug` (en otra carpeta, por ejemplo `-B build-debug`) muestra abajo a la izquierda la magnificación y las coordenadas del centro. La compilación Release no las muestra.
+
 ## Ejecutar
 
 Desde `cmd`, parado en `c/`:
@@ -45,7 +47,7 @@ build\FractalScreensaver.exe /s
 
 Abre en pantalla completa en el monitor principal. Se cierra al tocar una tecla, hacer clic o mover el mouse.
 
-`/s` es el argumento con el que Windows lanza los protectores de pantalla; el programa también arranca sin él. Windows usa además `/p <ventana>` para dibujar la vista previa dentro del recuadro del selector: ahí el mouse no lo cierra, no muestra el texto de zoom y coordenadas, y usa solo 2 hilos de cálculo. Termina solo cuando se cierra el diálogo o se elige otro protector. Con `/c` (configuración) sale enseguida, porque no tiene opciones.
+`/s` es el argumento con el que Windows lanza los protectores de pantalla; el programa también arranca sin él. Windows usa además `/p <ventana>` para dibujar la vista previa dentro del recuadro del selector: ahí el mouse no lo cierra y usa solo 2 hilos de cálculo. Termina solo cuando se cierra el diálogo o se elige otro protector. Con `/c` (configuración) sale enseguida, porque no tiene opciones.
 
 ### Instalarlo como protector de pantalla
 

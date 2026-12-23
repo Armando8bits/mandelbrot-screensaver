@@ -166,6 +166,15 @@ namespace
     // hace ruido, y renderScale compensa en el zoom profundo.
     constexpr unsigned int PREVIEW_MAX_THREADS = 2;
 
+    // HUD de diagnóstico (magnificación y coordenadas del centro,
+    // abajo a la izquierda): solo en compilaciones Debug. CMake define
+    // NDEBUG en Release, así que el protector instalado no lo muestra.
+#ifdef NDEBUG
+    constexpr bool SHOW_DIAGNOSTIC_HUD = false;
+#else
+    constexpr bool SHOW_DIAGNOSTIC_HUD = true;
+#endif
+
     // Estabilidad de renderScale: cada cambio de resolución mueve la
     // rejilla de muestreo y los píxeles cerca del borde cambian de
     // color (el "hervor"). Por eso renderScale no reacciona a cada
@@ -1999,11 +2008,14 @@ int main(int argc, char** argv)
         const double previousZoomFactor =
             transitionFrameScale > 0.0 ? std::max(1.0, transitionFrameScale / displayedScale) : 1.0;
 
-        // Sin HUD en la vista previa: en un recuadro de ~150 px el
-        // texto taparía casi todo el fractal.
+        // HUD solo en compilaciones Debug (ver SHOW_DIAGNOSTIC_HUD), y
+        // nunca en la vista previa: en un recuadro de ~150 px el texto
+        // taparía casi todo el fractal.
+        const bool showHud = SHOW_DIAGNOSTIC_HUD && !previewMode;
+
         renderer.render(
             transitionBlend, static_cast<float>(zoomFactor),
-            previewMode ? "" : zoomText, previewMode ? "" : coordText,
+            showHud ? zoomText : "", showHud ? coordText : "",
             static_cast<float>(previousZoomFactor)
         );
 

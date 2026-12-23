@@ -35,6 +35,8 @@ call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\
 
 Without `-DCMAKE_BUILD_TYPE=Release` the program is built without optimizations and deep zoom shows much lower resolution.
 
+For diagnostics, a build with `-DCMAKE_BUILD_TYPE=Debug` (in a separate folder, e.g. `-B build-debug`) shows the magnification and the center coordinates in the bottom-left corner. The Release build doesn't show them.
+
 ## Running
 
 From `cmd`, in `c/`:
@@ -45,7 +47,7 @@ build\FractalScreensaver.exe /s
 
 It opens full screen on the primary monitor and closes on any key press, mouse click or mouse movement.
 
-`/s` is the argument Windows uses to launch screensavers; the program also starts without it. Windows also uses `/p <window>` to draw the preview inside the selector's sample box: there the mouse doesn't close it, the zoom and coordinate text is hidden, and it uses only 2 compute threads. It exits on its own when the dialog closes or another screensaver is picked. With `/c` (settings) it exits immediately, since it has no options.
+`/s` is the argument Windows uses to launch screensavers; the program also starts without it. Windows also uses `/p <window>` to draw the preview inside the selector's sample box: there the mouse doesn't close it and it uses only 2 compute threads. It exits on its own when the dialog closes or another screensaver is picked. With `/c` (settings) it exits immediately, since it has no options.
 
 ### Installing it as a screensaver
 

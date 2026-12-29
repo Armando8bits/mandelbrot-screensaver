@@ -240,7 +240,18 @@ namespace
     // con el renderer real: con 0.35 la malla se ve, con 0.6 casi no;
     // el error contra la imagen completa sube de 3.54 a 3.73 (el
     // cuadro estirado sin acumular da 5.76).
-    constexpr float ACCUMULATION_SIGMA = 0.6f;
+    //
+    // Pero con 0.6 la malla volvía en zoom profundo, donde renderScale
+    // baja a 0.11-0.2 y cada texel cubre 5-9 píxeles de pantalla: en
+    // el monitor se veía como una trama regular con el paso exacto de
+    // la grilla del cuadro. Medido en el banco (energía de la imagen en
+    // la frecuencia de la grilla, relativa al fondo; la imagen completa
+    // calculada píxel a píxel da 1.62 a renderScale 0.17 y 2.22 a
+    // 0.11): con 0.6, 2.23 y 3.16; con 1.0, 1.71 y 2.46, casi lo que ya
+    // tiene el propio fractal. El detalle que coincide con la imagen
+    // completa baja 5% y 8%, y a renderScale 0.3 (sin malla visible
+    // con ningún valor) solo 1%; el error medio incluso baja un poco.
+    constexpr float ACCUMULATION_SIGMA = 1.0f;
 
     // Peso mínimo del color interpolado entre muestras: con la historia
     // vacía (primer cuadro) la imagen es la interpolación bilineal de

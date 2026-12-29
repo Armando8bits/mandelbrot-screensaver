@@ -21,6 +21,38 @@ public:
     // bilineal sin cambios adicionales.
     void updateTexture(int width, int height, const std::vector<uint8_t>& pixels);
 
+    // Acumulación temporal: en vez de reemplazar la imagen, suma el
+    // cuadro nuevo a una historia a resolución de pantalla. Mientras
+    // se hace zoom el fractal no cambia, solo se agranda: la historia
+    // del cuadro anterior se reproyecta a la vista nueva y cada
+    // cuadro, calculado con la grilla corrida una fracción de texel
+    // distinta (jitter), aporta muestras en lugares nuevos. Con
+    // varios cuadros el detalle supera al de uno solo.
+    //
+    // jitterX/Y: corrimiento de la grilla de este cuadro, en texeles
+    // del cuadro (el texel i se calculó en la posición i + jitter).
+    // historyScaleRatio: scale de este cuadro / scale del anterior.
+    // historyOffsetU/V: centro de este cuadro menos el del anterior,
+    // en coordenadas de textura de la vista anterior.
+    // resetHistory: descarta la historia (cambio de objetivo o de
+    // minicopia, o primer cuadro).
+    // historyKeep: cuánto de la historia se conserva (0 a 1). Con 0 la
+    // imagen es solo el cuadro nuevo, como sin acumulación: con
+    // resolución alta la acumulación ya no suma detalle y solo
+    // desenfoca (ver ACCUMULATION_* en main.cpp).
+    void accumulateFrame(
+        int width,
+        int height,
+        const std::vector<uint8_t>& pixels,
+        float jitterX,
+        float jitterY,
+        float historyScaleRatio,
+        float historyOffsetU,
+        float historyOffsetV,
+        bool resetHistory,
+        float historyKeep
+    );
+
     // Congela la textura actual (la última imagen dibujada) como
     // "textura anterior" para el crossfade. Se llama justo antes
     // de reemplazar la textura actual por la del nuevo objetivo,
@@ -100,4 +132,23 @@ private:
     unsigned int overlayVbo_;
     unsigned int overlayShaderProgram_;
     int overlayColorUniformLocation_;
+
+    // Acumulación temporal (ver accumulateFrame): dos texturas
+    // RGBA16F a resolución de pantalla que se alternan (una se lee,
+    // la otra se escribe). Guardan color premultiplicado por el peso
+    // acumulado (rgb = Σ peso·color, a = Σ peso).
+    unsigned int historyTextures_[2];
+    int historyIndex_;
+    unsigned int historyFbo_;
+    unsigned int accumulateProgram_;
+    unsigned int resolveProgram_;
+    int currentAccumulatedUniformLocation_;
+
+    // true desde el primer accumulateFrame: la pantalla muestra la
+    // historia en vez de texture_.
+    bool historyActive_;
+
+    // beginTransition() congeló la historia como imagen anterior: el
+    // próximo cuadro empieza una historia nueva.
+    bool historyResetPending_;
 };

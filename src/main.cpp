@@ -175,6 +175,68 @@ namespace
     constexpr bool SHOW_DIAGNOSTIC_HUD = true;
 #endif
 
+    // Acumulación temporal (ver Renderer::accumulateFrame): cada
+    // cuadro se calcula con la grilla corrida una fracción de texel
+    // distinta y se suma a una historia a resolución de pantalla. En
+    // zoom profundo, donde un cuadro solo alcanza a calcular el 1-2%
+    // de los píxeles, la historia junta las muestras de los últimos
+    // ~10 cuadros.
+    constexpr bool ENABLE_TEMPORAL_ACCUMULATION = true;
+
+    // La acumulación solo vale la pena con resolución baja: con
+    // resolución alta el corrimiento de la grilla y la reproyección
+    // desenfocan cerca de 1 píxel sin sumar detalle (medido en vivo: a
+    // 10^7.5, renderScale 0.9-1.0, la imagen quedaba claramente más
+    // blanda). Hasta ACCUMULATION_FULL_RENDER_SCALE es completa; desde
+    // ACCUMULATION_OFF_RENDER_SCALE no hay corrimiento ni historia (la
+    // imagen es el cuadro tal cual); en el medio, proporcional.
+    constexpr double ACCUMULATION_FULL_RENDER_SCALE = 0.35;
+    constexpr double ACCUMULATION_OFF_RENDER_SCALE = 0.7;
+
+    double accumulationStrength(double frameRenderScale)
+    {
+        if (!ENABLE_TEMPORAL_ACCUMULATION)
+        {
+            return 0.0;
+        }
+
+        return std::clamp(
+            (ACCUMULATION_OFF_RENDER_SCALE - frameRenderScale)
+                / (ACCUMULATION_OFF_RENDER_SCALE - ACCUMULATION_FULL_RENDER_SCALE),
+            0.0, 1.0
+        );
+    }
+
+    // Zoom más lento en lo profundo: por debajo de esta resolución
+    // interna la velocidad baja en proporción (renderScale /
+    // DEEP_ZOOM_SLOWDOWN_RENDER_SCALE), hasta DEEP_ZOOM_MIN_SPEED.
+    // Cada zona recibe así más cuadros y la acumulación junta más
+    // muestras: es como darle más tiempo a cada cuadro, sin bajar los
+    // cuadros por segundo.
+    constexpr double DEEP_ZOOM_SLOWDOWN_RENDER_SCALE = 0.3;
+    constexpr double DEEP_ZOOM_MIN_SPEED = 0.5;
+
+    // Rapidez con que la velocidad sigue a renderScale (fracción por
+    // segundo): renderScale cambia a saltos y el zoom no debe notarlo.
+    constexpr double DEEP_ZOOM_SPEED_RAMP_PER_SECOND = 0.5;
+
+    // Secuencia de Halton (base 2 y 3): corrimientos de la grilla que
+    // cubren la celda de forma pareja sin repetirse. Devuelve un valor
+    // en [-0.5, 0.5).
+    double haltonOffset(int index, int base)
+    {
+        double result = 0.0;
+        double fraction = 1.0 / base;
+
+        for (int i = index; i > 0; i /= base)
+        {
+            result += fraction * (i % base);
+            fraction /= base;
+        }
+
+        return result - 0.5;
+    }
+
     // Estabilidad de renderScale: cada cambio de resolución mueve la
     // rejilla de muestreo y los píxeles cerca del borde cambian de
     // color (el "hervor"). Por eso renderScale no reacciona a cada
@@ -578,6 +640,26 @@ namespace
         // frameGeneration en el bucle principal): un fotograma de una
         // generación anterior está en otro sistema de coordenadas.
         int generation = 0;
+
+        // Vista del cuadro para la acumulación temporal (ver
+        // FrameView): centro sin el corrimiento, corrimiento y giro.
+        BigFloat viewCenterX{};
+        BigFloat viewCenterY{};
+        double jitterX = 0.0;
+        double jitterY = 0.0;
+        double rotation = 0.0;
+    };
+
+    // Lo que la acumulación temporal necesita saber de un pedido y
+    // que MandelbrotConfig no guarda: el centro de la vista sin el
+    // corrimiento de la grilla (config.centerX ya lo incluye) y el
+    // corrimiento en texeles.
+    struct FrameView
+    {
+        BigFloat centerX{};
+        BigFloat centerY{};
+        double jitterX = 0.0;
+        double jitterY = 0.0;
     };
 
     class FractalWorker
@@ -616,12 +698,13 @@ namespace
             stop();
         }
 
-        void submit(const MandelbrotConfig& config, int generation)
+        void submit(const MandelbrotConfig& config, int generation, const FrameView& view)
         {
             {
                 std::lock_guard<std::mutex> lock(configMutex_);
                 pendingConfig_ = config;
                 pendingGeneration_ = generation;
+                pendingView_ = view;
 
                 // El cuadro en curso es de coordenadas viejas (ver
                 // FractalFrame::generation): se corta en vez de esperarlo,
@@ -659,6 +742,7 @@ namespace
             {
                 MandelbrotConfig config;
                 int generation = 0;
+                FrameView view;
 
                 {
                     std::unique_lock<std::mutex> lock(configMutex_);
@@ -676,6 +760,7 @@ namespace
 
                     config = pendingConfig_;
                     generation = pendingGeneration_;
+                    view = pendingView_;
                     runningGeneration_ = generation;
                     cancelCurrent_.store(false, std::memory_order_relaxed);
                     hasPendingConfig_ = false;
@@ -724,6 +809,12 @@ namespace
                         generation
                     };
 
+                    latestFrame_.viewCenterX = view.centerX;
+                    latestFrame_.viewCenterY = view.centerY;
+                    latestFrame_.jitterX = view.jitterX;
+                    latestFrame_.jitterY = view.jitterY;
+                    latestFrame_.rotation = config.rotation;
+
                     hasResult_ = true;
                 }
                 catch (const std::exception& e)
@@ -743,6 +834,7 @@ namespace
         std::condition_variable configCv_;
         MandelbrotConfig pendingConfig_{};
         int pendingGeneration_ = 0;
+        FrameView pendingView_{};
 
         // Generación del cuadro en curso; protegida por configMutex_.
         int runningGeneration_ = 0;
@@ -1368,6 +1460,19 @@ int main(int argc, char** argv)
     // FractalFrame::generation).
     int frameGeneration = 0;
 
+    // Velocidad relativa del zoom en lo profundo (ver
+    // DEEP_ZOOM_SLOWDOWN_RENDER_SCALE), suavizada.
+    double deepZoomSpeed = 1.0;
+
+    // Acumulación temporal: índice en la secuencia de Halton del
+    // próximo pedido, y vista del último cuadro sumado a la historia
+    // (para reproyectarla al siguiente).
+    int jitterIndex = 1;
+    int accumulatedGeneration = -1;
+    double accumulatedScale = 0.0;
+    BigFloat accumulatedCenterX{};
+    BigFloat accumulatedCenterY{};
+
     // maxIterations del último fotograma mostrado, y techo de
     // iteraciones después de un cambio de minicopia (0 = sin techo;
     // ver MINIBROT_SWAP_ITERATION_GROWTH_PER_SECOND).
@@ -1447,7 +1552,13 @@ int main(int argc, char** argv)
             MIN_ZOOM_THROTTLE, zoomSlackRatio * zoomSlackRatio
         );
 
-        scale *= std::pow(ZOOM_SPEED_PER_SECOND, dt * zoomBoost * zoomThrottle);
+        const double deepZoomSpeedTarget = std::clamp(
+            renderScale / DEEP_ZOOM_SLOWDOWN_RENDER_SCALE, DEEP_ZOOM_MIN_SPEED, 1.0
+        );
+        deepZoomSpeed += (deepZoomSpeedTarget - deepZoomSpeed)
+            * (1.0 - std::pow(1.0 - DEEP_ZOOM_SPEED_RAMP_PER_SECOND, dt));
+
+        scale *= std::pow(ZOOM_SPEED_PER_SECOND, dt * zoomBoost * zoomThrottle * deepZoomSpeed);
 
         const double targetMinScale =
             TARGETS[visitOrder[visitPosition]]
@@ -1775,12 +1886,38 @@ int main(int argc, char** argv)
         const bool allowSupersampling =
             renderScale > SUPERSAMPLING_MIN_RENDER_SCALE;
 
+        // Corrimiento de la grilla para la acumulación temporal: el
+        // texel i se calcula en i + jitter (en texeles). El paso de un
+        // texel es 2·scale/alto en ambos ejes (ver mandelbrot.cpp), y
+        // el corrimiento va girado como el resto de la vista.
+        FrameView frameView{centerX, centerY, 0.0, 0.0};
+        BigFloat jitteredCenterX = centerX;
+        BigFloat jitteredCenterY = centerY;
+
+        const double jitterAmount = accumulationStrength(renderScale);
+
+        if (jitterAmount > 0.0)
+        {
+            frameView.jitterX = jitterAmount * haltonOffset(jitterIndex, 2);
+            frameView.jitterY = jitterAmount * haltonOffset(jitterIndex, 3);
+            ++jitterIndex;
+
+            const double step = 2.0 * scale / renderHeight;
+            const double offsetX = frameView.jitterX * step;
+            const double offsetY = frameView.jitterY * step;
+            const double cosRotation = std::cos(viewRotation);
+            const double sinRotation = std::sin(viewRotation);
+
+            jitteredCenterX = centerX + BigFloat::fromDouble(offsetX * cosRotation - offsetY * sinRotation);
+            jitteredCenterY = centerY + BigFloat::fromDouble(offsetX * sinRotation + offsetY * cosRotation);
+        }
+
         const MandelbrotConfig config
         {
             renderWidth,
             renderHeight,
-            centerX,
-            centerY,
+            jitteredCenterX,
+            jitteredCenterY,
             scale,
             maxIterations,
             allowSupersampling,
@@ -1804,7 +1941,7 @@ int main(int argc, char** argv)
         // el último resultado terminado sin bloquearse. Mientras
         // no haya uno nuevo, se sigue mostrando el último
         // fotograma ya subido: el bucle nunca espera al cálculo.
-        worker.submit(config, frameGeneration);
+        worker.submit(config, frameGeneration, frameView);
 
         FractalFrame frame;
 
@@ -1905,7 +2042,54 @@ int main(int argc, char** argv)
                     );
                 }
 
-                renderer.updateTexture(frame.width, frame.height, frame.result.pixels);
+                if (ENABLE_TEMPORAL_ACCUMULATION)
+                {
+                    // Vista anterior en coordenadas de textura de la
+                    // anterior: uOld = 0.5 + (u - 0.5)·(s/s0) + offset,
+                    // con offset = giro⁻¹(c - c0) / (ancho, alto) de la
+                    // vista anterior, en el plano.
+                    const bool reset =
+                        frame.generation != accumulatedGeneration || accumulatedScale <= 0.0;
+
+                    float scaleRatio = 1.0f;
+                    float offsetU = 0.0f;
+                    float offsetV = 0.0f;
+
+                    if (!reset)
+                    {
+                        const double dx = (frame.viewCenterX - accumulatedCenterX).toDouble();
+                        const double dy = (frame.viewCenterY - accumulatedCenterY).toDouble();
+                        const double cosRotation = std::cos(frame.rotation);
+                        const double sinRotation = std::sin(frame.rotation);
+                        const double localX = dx * cosRotation + dy * sinRotation;
+                        const double localY = -dx * sinRotation + dy * cosRotation;
+                        const double screenAspect =
+                            static_cast<double>(framebufferWidth) / framebufferHeight;
+
+                        scaleRatio = static_cast<float>(frame.scale / accumulatedScale);
+                        offsetU = static_cast<float>(localX / (2.0 * accumulatedScale * screenAspect));
+                        offsetV = static_cast<float>(localY / (2.0 * accumulatedScale));
+                    }
+
+                    const double frameRenderScale =
+                        static_cast<double>(frame.height) / framebufferHeight;
+
+                    renderer.accumulateFrame(
+                        frame.width, frame.height, frame.result.pixels,
+                        static_cast<float>(frame.jitterX), static_cast<float>(frame.jitterY),
+                        scaleRatio, offsetU, offsetV, reset,
+                        static_cast<float>(accumulationStrength(frameRenderScale))
+                    );
+
+                    accumulatedGeneration = frame.generation;
+                    accumulatedScale = frame.scale;
+                    accumulatedCenterX = frame.viewCenterX;
+                    accumulatedCenterY = frame.viewCenterY;
+                }
+                else
+                {
+                    renderer.updateTexture(frame.width, frame.height, frame.result.pixels);
+                }
             }
         }
 

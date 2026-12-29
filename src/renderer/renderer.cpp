@@ -72,12 +72,22 @@ namespace
             return (uv - vec2(0.5)) / zoomFactor + vec2(0.5);
         }
 
+        // 1.0 cuando uFractalTexture es la historia de la acumulación
+        // temporal (color premultiplicado por el peso, ver
+        // ACCUMULATE_FRAGMENT_SHADER_SOURCE) en vez del cuadro tal cual.
+        uniform float uCurrentAccumulated;
+
         void main()
         {
             vec4 current = blurredSample(
                 uFractalTexture,
                 digitalZoomUv(vTexCoord, uZoomFactor)
             );
+
+            if (uCurrentAccumulated > 0.5)
+            {
+                current = vec4(current.rgb / max(current.a, 1e-4), 1.0);
+            }
 
             vec4 previous = blurredSample(
                 uPreviousTexture,
@@ -86,6 +96,161 @@ namespace
             fragColor = mix(previous, current, uBlend);
         }
     )GLSL";
+
+    // ------------------------------------------------------------
+    // Acumulación temporal (ver Renderer::accumulateFrame)
+    //
+    // Escribe la historia nueva: la anterior reproyectada a la vista
+    // de este cuadro, más las muestras del cuadro. Cada píxel de la
+    // historia recibe el color del cuadro con un peso que es máximo
+    // donde cae justo una muestra calculada (el texel se calculó en
+    // ese punto exacto) y menor entre muestras (ahí el color es una
+    // interpolación; ver ACCUMULATION_SIGMA). Como cada cuadro corre la grilla una
+    // fracción de texel distinta, con los cuadros cada píxel termina
+    // dominado por muestras calculadas cerca de él.
+    //
+    // La historia se lee con Catmull-Rom en vez de bilineal: se
+    // vuelve a muestrear con cada cuadro, y el bilineal la iría
+    // desenfocando un poco cada vez.
+    // ------------------------------------------------------------
+    const char* ACCUMULATE_FRAGMENT_SHADER_SOURCE = R"GLSL(
+        #version 330 core
+
+        in vec2 vTexCoord;
+
+        out vec4 outHistory;
+
+        uniform sampler2D uHistory;
+        uniform sampler2D uFrame;
+
+        uniform vec2 uHistorySize;
+        uniform vec2 uFrameSize;
+        uniform vec2 uJitter;
+        uniform float uScreenAspect;
+
+        uniform float uHistoryValid;
+        uniform float uHistoryScale;
+        uniform vec2 uHistoryOffset;
+        uniform float uDecay;
+        uniform float uMaxWeight;
+        uniform float uSigma;
+        uniform float uFillWeight;
+
+        // Catmull-Rom de 9 lecturas bilineales.
+        vec4 sampleCatmullRom(sampler2D tex, vec2 uv, vec2 texSize)
+        {
+            vec2 samplePos = uv * texSize;
+            vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
+            vec2 f = samplePos - texPos1;
+
+            vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+            vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+            vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+            vec2 w3 = f * f * (-0.5 + 0.5 * f);
+
+            vec2 w12 = w1 + w2;
+            vec2 offset12 = w2 / w12;
+
+            vec2 p0 = (texPos1 - 1.0) / texSize;
+            vec2 p3 = (texPos1 + 2.0) / texSize;
+            vec2 p12 = (texPos1 + offset12) / texSize;
+
+            vec4 result = vec4(0.0);
+            result += texture(tex, vec2(p0.x, p0.y)) * w0.x * w0.y;
+            result += texture(tex, vec2(p12.x, p0.y)) * w12.x * w0.y;
+            result += texture(tex, vec2(p3.x, p0.y)) * w3.x * w0.y;
+            result += texture(tex, vec2(p0.x, p12.y)) * w0.x * w12.y;
+            result += texture(tex, vec2(p12.x, p12.y)) * w12.x * w12.y;
+            result += texture(tex, vec2(p3.x, p12.y)) * w3.x * w12.y;
+            result += texture(tex, vec2(p0.x, p3.y)) * w0.x * w3.y;
+            result += texture(tex, vec2(p12.x, p3.y)) * w12.x * w3.y;
+            result += texture(tex, vec2(p3.x, p3.y)) * w3.x * w3.y;
+            return result;
+        }
+
+        void main()
+        {
+            vec2 uv = vTexCoord;
+
+            vec4 history = vec4(0.0);
+
+            if (uHistoryValid > 0.5)
+            {
+                vec2 oldUv = vec2(0.5) + (uv - vec2(0.5)) * uHistoryScale + uHistoryOffset;
+
+                if (all(greaterThanEqual(oldUv, vec2(0.0))) && all(lessThanEqual(oldUv, vec2(1.0))))
+                {
+                    history = max(sampleCatmullRom(uHistory, oldUv, uHistorySize), vec4(0.0)) * uDecay;
+                }
+            }
+
+            // Posición en texeles del cuadro (la muestra del texel i
+            // está en t = i; ver mandelbrot.cpp: offset = min +
+            // rango·i/ancho). El ancho del cuadro se redondea a
+            // entero, así que su proporción no es exactamente la de
+            // la pantalla: x se mide desde el centro con la proporción
+            // de la pantalla.
+            vec2 t = vec2(
+                (uv.x - 0.5) * uScreenAspect * uFrameSize.y + 0.5 * uFrameSize.x,
+                uv.y * uFrameSize.y
+            ) - uJitter;
+
+            vec2 d = t - floor(t + 0.5);
+            float weight = exp(-dot(d, d) / (2.0 * uSigma * uSigma)) + uFillWeight;
+
+            vec3 color = texture(uFrame, (t + 0.5) / uFrameSize).rgb;
+
+            vec4 result = history + vec4(color * weight, weight);
+
+            if (result.a > uMaxWeight)
+            {
+                result *= uMaxWeight / result.a;
+            }
+
+            outHistory = result;
+        }
+    )GLSL";
+
+    // Historia normalizada (rgb / peso), para congelarla como imagen
+    // anterior del crossfade (ver beginTransition).
+    const char* RESOLVE_FRAGMENT_SHADER_SOURCE = R"GLSL(
+        #version 330 core
+
+        in vec2 vTexCoord;
+
+        out vec4 fragColor;
+
+        uniform sampler2D uHistory;
+
+        void main()
+        {
+            vec4 h = texture(uHistory, vTexCoord);
+            fragColor = vec4(h.rgb / max(h.a, 1e-4), 1.0);
+        }
+    )GLSL";
+
+    // Parámetros de la acumulación.
+    //
+    // Sigma del peso de cada muestra, en texeles del cuadro: más chico
+    // da más nitidez pero marca la grilla del último cuadro. El mismo
+    // punto del fractal sale con un color un poco distinto según dónde
+    // caigan las muestras (la paleta y el sombreado dependen de las
+    // vecinas del cuadro), y con un peso muy concentrado el cuadro más
+    // nuevo imprime su grilla como una malla fina. Medido en un banco
+    // con el renderer real: con 0.35 la malla se ve, con 0.6 casi no;
+    // el error contra la imagen completa sube de 3.54 a 3.73 (el
+    // cuadro estirado sin acumular da 5.76).
+    constexpr float ACCUMULATION_SIGMA = 0.6f;
+
+    // Peso mínimo del color interpolado entre muestras: con la historia
+    // vacía (primer cuadro) la imagen es la interpolación bilineal de
+    // siempre; después casi no cuenta.
+    constexpr float ACCUMULATION_FILL_WEIGHT = 0.02f;
+
+    // Tope del peso acumulado (cada cuadro aporta ~0.8 en promedio):
+    // limita la memoria a ~10 cuadros, para que la historia siga los
+    // cambios de color (techo de iteraciones, rango de la paleta).
+    constexpr float ACCUMULATION_MAX_WEIGHT = 8.0f;
 
     // Shader mínimo para el overlay de diagnóstico (ver
     // overlayfont.hpp): geometría ya en NDC, sin textura, un solo
@@ -138,7 +303,15 @@ Renderer::Renderer(int width, int height)
       overlayVao_(0),
       overlayVbo_(0),
       overlayShaderProgram_(0),
-      overlayColorUniformLocation_(-1)
+      overlayColorUniformLocation_(-1),
+      historyTextures_{0, 0},
+      historyIndex_(0),
+      historyFbo_(0),
+      accumulateProgram_(0),
+      resolveProgram_(0),
+      currentAccumulatedUniformLocation_(-1),
+      historyActive_(false),
+      historyResetPending_(true)
 {
     // --------------------------------------------------------
     // Crear texturas OpenGL
@@ -322,6 +495,36 @@ Renderer::Renderer(int width, int height)
         "uPreviousZoomFactor"
     );
 
+    currentAccumulatedUniformLocation_ = glGetUniformLocation(
+        shaderProgram_,
+        "uCurrentAccumulated"
+    );
+
+    // --------------------------------------------------------
+    // Acumulación temporal (ver accumulateFrame): historia a
+    // resolución de pantalla, en media precisión (el peso acumulado
+    // llega a ACCUMULATION_MAX_WEIGHT y el color premultiplicado
+    // necesita más que 8 bits).
+    // --------------------------------------------------------
+
+    for (unsigned int& history : historyTextures_)
+    {
+        glGenTextures(1, &history);
+        glBindTexture(GL_TEXTURE_2D, history);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, width, height, 0, GL_RGBA, GL_FLOAT, nullptr);
+    }
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    glGenFramebuffers(1, &historyFbo_);
+
+    accumulateProgram_ = createProgram(VERTEX_SHADER_SOURCE, ACCUMULATE_FRAGMENT_SHADER_SOURCE);
+    resolveProgram_ = createProgram(VERTEX_SHADER_SOURCE, RESOLVE_FRAGMENT_SHADER_SOURCE);
+
 
     // --------------------------------------------------------
     // Overlay de diagnóstico (ver drawOverlay): VAO/VBO propio,
@@ -407,6 +610,29 @@ Renderer::~Renderer()
     if (overlayShaderProgram_ != 0)
     {
         glDeleteProgram(overlayShaderProgram_);
+    }
+
+    for (unsigned int history : historyTextures_)
+    {
+        if (history != 0)
+        {
+            glDeleteTextures(1, &history);
+        }
+    }
+
+    if (historyFbo_ != 0)
+    {
+        glDeleteFramebuffers(1, &historyFbo_);
+    }
+
+    if (accumulateProgram_ != 0)
+    {
+        glDeleteProgram(accumulateProgram_);
+    }
+
+    if (resolveProgram_ != 0)
+    {
+        glDeleteProgram(resolveProgram_);
     }
 }
 
@@ -528,8 +754,138 @@ void Renderer::updateTexture(
 }
 
 
+void Renderer::accumulateFrame(
+    int width,
+    int height,
+    const std::vector<uint8_t>& pixels,
+    float jitterX,
+    float jitterY,
+    float historyScaleRatio,
+    float historyOffsetU,
+    float historyOffsetV,
+    bool resetHistory,
+    float historyKeep
+)
+{
+    // El cuadro sube a texture_ como siempre; la historia lo lee de ahí.
+    updateTexture(width, height, pixels);
+
+    const float keep = std::clamp(historyKeep, 0.0f, 1.0f);
+    const bool historyValid = historyActive_ && !historyResetPending_ && !resetHistory && keep > 0.0f;
+
+    // La información de la historia se reparte en más píxeles al
+    // acercarse: su peso baja con el área (scale nuevo / anterior)².
+    const float shrink = std::clamp(historyScaleRatio, 0.0f, 1.0f);
+    const float decay = shrink * shrink * keep;
+
+    const int source = historyIndex_;
+    const int target = 1 - historyIndex_;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, historyFbo_);
+    glFramebufferTexture2D(
+        GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, historyTextures_[target], 0
+    );
+    glViewport(0, 0, screenWidth_, screenHeight_);
+
+    // El blending global (pensado para el overlay) arruinaría el
+    // color premultiplicado: esta pasada escribe tal cual.
+    glDisable(GL_BLEND);
+
+    glUseProgram(accumulateProgram_);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, historyTextures_[source]);
+    glUniform1i(glGetUniformLocation(accumulateProgram_, "uHistory"), 0);
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, texture_);
+    glUniform1i(glGetUniformLocation(accumulateProgram_, "uFrame"), 1);
+
+    glUniform2f(
+        glGetUniformLocation(accumulateProgram_, "uHistorySize"),
+        static_cast<float>(screenWidth_), static_cast<float>(screenHeight_)
+    );
+    glUniform2f(
+        glGetUniformLocation(accumulateProgram_, "uFrameSize"),
+        static_cast<float>(width), static_cast<float>(height)
+    );
+    glUniform2f(glGetUniformLocation(accumulateProgram_, "uJitter"), jitterX, jitterY);
+    glUniform1f(
+        glGetUniformLocation(accumulateProgram_, "uScreenAspect"),
+        static_cast<float>(screenWidth_) / static_cast<float>(screenHeight_)
+    );
+    glUniform1f(glGetUniformLocation(accumulateProgram_, "uHistoryValid"), historyValid ? 1.0f : 0.0f);
+    glUniform1f(glGetUniformLocation(accumulateProgram_, "uHistoryScale"), historyScaleRatio);
+    glUniform2f(glGetUniformLocation(accumulateProgram_, "uHistoryOffset"), historyOffsetU, historyOffsetV);
+    glUniform1f(glGetUniformLocation(accumulateProgram_, "uDecay"), decay);
+    glUniform1f(glGetUniformLocation(accumulateProgram_, "uMaxWeight"), ACCUMULATION_MAX_WEIGHT);
+    glUniform1f(glGetUniformLocation(accumulateProgram_, "uSigma"), ACCUMULATION_SIGMA);
+    glUniform1f(glGetUniformLocation(accumulateProgram_, "uFillWeight"), ACCUMULATION_FILL_WEIGHT);
+
+    glBindVertexArray(vao_);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindVertexArray(0);
+
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glUseProgram(0);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glEnable(GL_BLEND);
+
+    historyIndex_ = target;
+    historyActive_ = true;
+    historyResetPending_ = false;
+}
+
+
 void Renderer::beginTransition()
 {
+    if (historyActive_)
+    {
+        // Con acumulación lo que se ve es la historia: se congela su
+        // versión normalizada, a resolución de pantalla, y el próximo
+        // cuadro empieza una historia nueva (otra vista).
+        if (previousWidth_ != screenWidth_ || previousHeight_ != screenHeight_)
+        {
+            glBindTexture(GL_TEXTURE_2D, previousTexture_);
+            glTexImage2D(
+                GL_TEXTURE_2D, 0, GL_RGB8, screenWidth_, screenHeight_, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr
+            );
+            glBindTexture(GL_TEXTURE_2D, 0);
+
+            previousWidth_ = screenWidth_;
+            previousHeight_ = screenHeight_;
+        }
+
+        glBindFramebuffer(GL_FRAMEBUFFER, historyFbo_);
+        glFramebufferTexture2D(
+            GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, previousTexture_, 0
+        );
+        glViewport(0, 0, screenWidth_, screenHeight_);
+        glDisable(GL_BLEND);
+
+        glUseProgram(resolveProgram_);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, historyTextures_[historyIndex_]);
+        glUniform1i(glGetUniformLocation(resolveProgram_, "uHistory"), 0);
+
+        glBindVertexArray(vao_);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glBindVertexArray(0);
+
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glUseProgram(0);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glEnable(GL_BLEND);
+
+        historyResetPending_ = true;
+        return;
+    }
+
     // previousTexture_ debe tener el mismo tamaño que texture_
     // para que el blit sea una copia directa sin reescalado.
     if (previousWidth_ != textureWidth_ || previousHeight_ != textureHeight_)
@@ -623,8 +979,9 @@ void Renderer::render(
     glUseProgram(shaderProgram_);
 
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, texture_);
+    glBindTexture(GL_TEXTURE_2D, historyActive_ ? historyTextures_[historyIndex_] : texture_);
     glUniform1i(textureUniformLocation_, 0);
+    glUniform1f(currentAccumulatedUniformLocation_, historyActive_ ? 1.0f : 0.0f);
 
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, previousTexture_);

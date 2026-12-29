@@ -1912,7 +1912,7 @@ int main(int argc, char** argv)
             jitteredCenterY = centerY + BigFloat::fromDouble(offsetX * sinRotation + offsetY * cosRotation);
         }
 
-        const MandelbrotConfig config
+        MandelbrotConfig config
         {
             renderWidth,
             renderHeight,
@@ -1933,6 +1933,19 @@ int main(int argc, char** argv)
 
             previewMode ? PREVIEW_MAX_THREADS : 0u
         };
+
+        // Atajo de interior para la minicopia del eslabón (ver
+        // MandelbrotConfig::hasMinibrot); generateMandelbrot decide
+        // si vale la pena según cuánto ocupa en el cuadro.
+        if (minibrot.found)
+        {
+            config.hasMinibrot = true;
+            config.minibrotX = minibrot.x;
+            config.minibrotY = minibrot.y;
+            config.minibrotPeriod = minibrot.period;
+            config.minibrotSizeReal = minibrot.sizeReal;
+            config.minibrotSizeImag = minibrot.sizeImag;
+        }
 
         // Publica la configuración deseada para este instante (el
         // hilo de fondo la toma en cuanto termina con la anterior;

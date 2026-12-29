@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <complex>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -1086,6 +1087,443 @@ namespace
     // rebasear en bucle sin avanzar de verdad.
     constexpr int REBASE_MIN_ITERATIONS_BEFORE_RETRY = 8;
 
+    // --------------------------------------------------------
+    // Interior de la minicopia conocida
+    //
+    // La comparación exacta de computeEscapePerturbation (z repite
+    // un valor bit a bit) casi nunca se cumple en zoom profundo: un
+    // píxel interior cerca del borde de una minicopia converge a su
+    // ciclo de a un factor |λ| por vuelta (λ = multiplicador del
+    // ciclo), y en las ~16 vueltas que da antes de maxIterations no
+    // llega a repetir 53 bits. Medido a 7e-18 junto a una minicopia
+    // de período 1312: 7% de los píxeles corrían las 20992
+    // iteraciones completas (31% de todo el cálculo del cuadro) y
+    // ninguno cortaba por ciclo.
+    //
+    // Se probó detectarlo píxel por píxel (período por las pasadas
+    // de la órbita cerca de 0, ciclo por Newton): acertaba sin falsos
+    // positivos, pero los intentos en el exterior (ciclos repulsores
+    // de período 2 y 86 en el valle del caballito de mar) costaban
+    // más iteraciones que las que ahorraba.
+    //
+    // En cambio, la minicopia hacia la que va el zoom ya se conoce
+    // (MandelbrotConfig::hasMinibrot): núcleo N, período p y tamaño
+    // complejo S, con c ≈ N + S·c' donde c' recorre el conjunto
+    // entero. Su cuerpo principal es casi exactamente el cardioide
+    // c' = μ/2 - μ²/4 con |μ| < 1 (μ es, además, aproximadamente el
+    // multiplicador del ciclo de período p). Medido en esa misma
+    // minicopia a 2e-17, 7e-18 y 5.6e-18: los píxeles con |μ| < 1
+    // eran interiores en el 100% de los casos, sin ningún falso
+    // positivo. Se usa |μ| < MINIBROT_INTERIOR_RADIUS, con margen,
+    // y antes se verifica el modelo con Newton (ver
+    // verifyMinibrotModel): ningún píxel depende solo de la
+    // estimación del tamaño.
+    // --------------------------------------------------------
+
+    // Radio en μ del cardioide que se da por interior (y, igual, en
+    // el multiplicador del bulbo de período 2p).
+    constexpr double MINIBROT_INTERIOR_RADIUS = 0.95;
+
+    // Puntos del borde de ese cardioide (|μ| = MINIBROT_INTERIOR_RADIUS)
+    // donde se verifica con Newton que de verdad hay un ciclo
+    // atractor de período p.
+    constexpr int MINIBROT_VERIFY_SAMPLES = 8;
+
+    // En esos puntos, |λ| medido debe quedar por debajo de esto: si
+    // el modelo fuera malo (tamaño mal estimado), λ no seguiría a μ.
+    constexpr double MINIBROT_VERIFY_MAX_MULTIPLIER = 0.98;
+
+    // Solo vale la pena (verificación incluida) si el cardioide cubre
+    // al menos esta cantidad de píxeles del cuadro.
+    constexpr double MINIBROT_MIN_INTERIOR_PIXELS = 50.0;
+
+    // Vueltas de f^p por verificación de Newton.
+    constexpr int INTERIOR_NEWTON_STEPS = 10;
+
+    // Newton se da por convergido cuando el paso es menor que esto
+    // relativo a |w|: λ depende de w a través del factor 2·w, así
+    // que 1e-8 relativo deja λ con 8 cifras, de sobra para los
+    // márgenes de arriba.
+    constexpr double INTERIOR_NEWTON_TOLERANCE_SQ = 1e-16;
+
+    struct LoopEvaluation
+    {
+        double re;
+        double im;
+        double derivativeRe;
+        double derivativeIm;
+        bool valid;
+    };
+
+    // f^q(w) y su derivada respecto de w para el c de este píxel,
+    // por perturbación contra la referencia empezando desde Z_0 = 0
+    // (así dz = w exacto, sin pérdida aunque w sea diminuto). Mismo
+    // rebase exacto que computeEscapePerturbation ante cancelación o
+    // fin de la referencia. valid = false si escapa: un punto que
+    // escapa no puede estar en un ciclo.
+    LoopEvaluation evaluateLoop(
+        double wRe,
+        double wIm,
+        int period,
+        double dcReal,
+        double dcImag,
+        const ReferenceOrbit& orbit
+    )
+    {
+        const int refLength = static_cast<int>(orbit.zReal.size());
+
+        double zr = 0.0;
+        double zi = 0.0;
+        double dzReal = wRe;
+        double dzImag = wIm;
+        int refIndex = 0;
+
+        double derRe = 1.0;
+        double derIm = 0.0;
+
+        for (int k = 0; k < period; ++k)
+        {
+            if (refIndex >= refLength)
+            {
+                dzReal += zr;
+                dzImag += zi;
+                zr = 0.0;
+                zi = 0.0;
+                refIndex = 0;
+            }
+
+            const double fullRe = zr + dzReal;
+            const double fullIm = zi + dzImag;
+
+            const double newDerRe = 2.0 * (fullRe * derRe - fullIm * derIm);
+            const double newDerIm = 2.0 * (fullRe * derIm + fullIm * derRe);
+            derRe = newDerRe;
+            derIm = newDerIm;
+
+            const double newDzReal =
+                2.0 * (zr * dzReal - zi * dzImag) + (dzReal * dzReal - dzImag * dzImag) + dcReal;
+            const double newDzImag =
+                2.0 * (zr * dzImag + zi * dzReal) + 2.0 * dzReal * dzImag + dcImag;
+            dzReal = newDzReal;
+            dzImag = newDzImag;
+
+            zr = orbit.zReal[refIndex];
+            zi = orbit.zImag[refIndex];
+            ++refIndex;
+
+            const double actualRe = zr + dzReal;
+            const double actualIm = zi + dzImag;
+            const double actualMagSq = actualRe * actualRe + actualIm * actualIm;
+
+            if (actualMagSq > 4.0 || !std::isfinite(actualMagSq))
+            {
+                return LoopEvaluation{0.0, 0.0, 0.0, 0.0, false};
+            }
+
+            const double dzMagSq = dzReal * dzReal + dzImag * dzImag;
+
+            if (dzMagSq > 0.0 && actualMagSq < dzMagSq * GLITCH_MAGNITUDE_RATIO)
+            {
+                dzReal = actualRe;
+                dzImag = actualIm;
+                zr = 0.0;
+                zi = 0.0;
+                refIndex = 0;
+            }
+        }
+
+        return LoopEvaluation{zr + dzReal, zi + dzImag, derRe, derIm, true};
+    }
+
+    // Multiplicador |λ| del ciclo de período q (o divisor de q) que
+    // Newton encuentra sobre f^q(w) - w = 0 empezando en w; infinito
+    // si no converge a un punto fijo. |λ| < 1 es un ciclo atractor:
+    // c está en el interior del conjunto, con certeza.
+    double cycleMultiplierNear(
+        double wRe,
+        double wIm,
+        int period,
+        double dcReal,
+        double dcImag,
+        const ReferenceOrbit& orbit
+    )
+    {
+        constexpr double NONE = std::numeric_limits<double>::infinity();
+
+        for (int step = 0; step < INTERIOR_NEWTON_STEPS; ++step)
+        {
+            const LoopEvaluation loop = evaluateLoop(wRe, wIm, period, dcReal, dcImag, orbit);
+
+            if (!loop.valid)
+            {
+                return NONE;
+            }
+
+            // Newton: w -= (f^q(w) - w) / ((f^q)'(w) - 1).
+            const double fRe = loop.re - wRe;
+            const double fIm = loop.im - wIm;
+            const double gRe = loop.derivativeRe - 1.0;
+            const double gIm = loop.derivativeIm;
+            const double gMagSq = gRe * gRe + gIm * gIm;
+
+            if (!(gMagSq > 0.0) || !std::isfinite(gMagSq))
+            {
+                return NONE;
+            }
+
+            const double stepRe = (fRe * gRe + fIm * gIm) / gMagSq;
+            const double stepIm = (fIm * gRe - fRe * gIm) / gMagSq;
+
+            wRe -= stepRe;
+            wIm -= stepIm;
+
+            const double wMagSq = wRe * wRe + wIm * wIm;
+
+            if (!(wMagSq < 4.0))
+            {
+                return NONE;
+            }
+
+            if (stepRe * stepRe + stepIm * stepIm <= wMagSq * INTERIOR_NEWTON_TOLERANCE_SQ)
+            {
+                // λ en el punto final (no en el anterior al último
+                // paso): una evaluación más, que también confirma que
+                // de verdad es un punto fijo.
+                const LoopEvaluation fixed = evaluateLoop(wRe, wIm, period, dcReal, dcImag, orbit);
+
+                if (!fixed.valid)
+                {
+                    return NONE;
+                }
+
+                const double residualRe = fixed.re - wRe;
+                const double residualIm = fixed.im - wIm;
+                const double lambdaMagSq =
+                    fixed.derivativeRe * fixed.derivativeRe + fixed.derivativeIm * fixed.derivativeIm;
+
+                if (residualRe * residualRe + residualIm * residualIm > wMagSq * 1e-8)
+                {
+                    return NONE;
+                }
+
+                return std::sqrt(lambdaMagSq);
+            }
+        }
+
+        return NONE;
+    }
+
+    // Ver "Interior de la minicopia conocida". Todo relativo a la
+    // referencia de la perturbación, en el mismo plano que el dc de
+    // cada píxel (ya girado por la vista).
+    struct MinibrotInteriorModel
+    {
+        bool enabled = false;
+
+        // El bulbo de período 2p (el disco pegado a la izquierda del
+        // cardioide) se verifica aparte: puede fallar sin invalidar
+        // el cardioide.
+        bool bulbEnabled = false;
+
+        double nucleusReal = 0.0;
+        double nucleusImag = 0.0;
+
+        // 1/S, para pasar de dc a c' = (dc - núcleo)/S.
+        double inverseSizeReal = 0.0;
+        double inverseSizeImag = 0.0;
+
+        bool contains(double dcReal, double dcImag) const
+        {
+            const double offsetReal = dcReal - nucleusReal;
+            const double offsetImag = dcImag - nucleusImag;
+
+            const double cReal = offsetReal * inverseSizeReal - offsetImag * inverseSizeImag;
+            const double cImag = offsetReal * inverseSizeImag + offsetImag * inverseSizeReal;
+
+            // Cardioide y bulbo caben en |c'| < 1.25: descarte barato
+            // antes de la raíz para casi todos los píxeles del cuadro.
+            if (cReal * cReal + cImag * cImag > 1.5625)
+            {
+                return false;
+            }
+
+            // Bulbo: |c' + 1| < 1/4 es |λ| < 1 para el ciclo de período
+            // 2 (λ = 4·(c' + 1)); con el mismo margen que el cardioide.
+            if (bulbEnabled)
+            {
+                const double bulbReal = cReal + 1.0;
+                const double bulbRadius = 0.25 * MINIBROT_INTERIOR_RADIUS;
+
+                if (bulbReal * bulbReal + cImag * cImag < bulbRadius * bulbRadius)
+                {
+                    return true;
+                }
+            }
+
+            // Inversa de c' = μ/2 - μ²/4: 1 - 4c' = (1 - μ)², y para
+            // |μ| < 1 la raíz principal es 1 - μ (parte real
+            // positiva). Afuera del cardioide sale |μ| >= 1.
+            const std::complex<double> mu =
+                1.0 - std::sqrt(std::complex<double>(1.0 - 4.0 * cReal, -4.0 * cImag));
+
+            return std::norm(mu) < MINIBROT_INTERIOR_RADIUS * MINIBROT_INTERIOR_RADIUS;
+        }
+    };
+
+    // Verifica el modelo de la minicopia en el borde del cardioide
+    // que se va a dar por interior: en cada punto, Newton desde w = 0
+    // (el punto crítico, que todo ciclo atractor atrae) tiene que
+    // encontrar un ciclo de período p con |λ| chico. Es lo que
+    // garantiza que ningún píxel dependa solo de la estimación del
+    // tamaño: si el modelo estuviera corrido, los puntos de prueba
+    // caerían afuera (sin ciclo atractor) o con λ lejos de μ.
+    bool verifyMinibrotModel(
+        const MinibrotInteriorModel& model,
+        double sizeReal,
+        double sizeImag,
+        int period,
+        bool bulb,
+        const ReferenceOrbit& orbit
+    )
+    {
+        constexpr double TWO_PI = 6.283185307179586;
+
+        for (int i = 0; i < MINIBROT_VERIFY_SAMPLES; ++i)
+        {
+            const double angle = TWO_PI * (i + 0.5) / MINIBROT_VERIFY_SAMPLES;
+            const std::complex<double> mu = std::polar(MINIBROT_INTERIOR_RADIUS, angle);
+
+            // Cardioide: c' = μ/2 - μ²/4. Bulbo: c' = -1 + μ/4, con
+            // ciclo de período 2p.
+            const std::complex<double> unitC = bulb ? -1.0 + 0.25 * mu : 0.5 * mu - 0.25 * mu * mu;
+            const std::complex<double> dc =
+                std::complex<double>(model.nucleusReal, model.nucleusImag) +
+                std::complex<double>(sizeReal, sizeImag) * unitC;
+
+            const double multiplier = cycleMultiplierNear(
+                0.0, 0.0, bulb ? 2 * period : period, dc.real(), dc.imag(), orbit
+            );
+
+            if (!(multiplier < MINIBROT_VERIFY_MAX_MULTIPLIER))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // Arma el modelo si hay minicopia, si ocupa suficiente del cuadro
+    // y si pasa la verificación. La verificación depende solo de la
+    // minicopia (son propiedades de los puntos c, no del cuadro), así
+    // que se recuerda la última: se paga una vez por minicopia.
+    MinibrotInteriorModel buildMinibrotInteriorModel(
+        const MandelbrotConfig& config,
+        const BigFloat& referenceX,
+        const BigFloat& referenceY,
+        const ReferenceOrbit& orbit
+    )
+    {
+        MinibrotInteriorModel model;
+
+        if (!config.hasMinibrot || config.minibrotPeriod <= 0)
+        {
+            return model;
+        }
+
+        const double sizeMagSq =
+            config.minibrotSizeReal * config.minibrotSizeReal +
+            config.minibrotSizeImag * config.minibrotSizeImag;
+
+        if (!(sizeMagSq > 0.0) || !std::isfinite(sizeMagSq))
+        {
+            return model;
+        }
+
+        // Área del cardioide de radio r en μ: (3π/8)·r² para el
+        // conjunto entero, por |S|² en el plano de la vista.
+        const double pixelSize = 2.0 * config.scale / config.height;
+        const double cardioidArea =
+            1.1780972450961724 * MINIBROT_INTERIOR_RADIUS * MINIBROT_INTERIOR_RADIUS * sizeMagSq;
+
+        if (cardioidArea < MINIBROT_MIN_INTERIOR_PIXELS * pixelSize * pixelSize)
+        {
+            return model;
+        }
+
+        model.nucleusReal = (config.minibrotX - referenceX).toDouble();
+        model.nucleusImag = (config.minibrotY - referenceY).toDouble();
+
+        // Lejos de la vista no hay píxeles que ahorrar (y el núcleo
+        // en double tampoco sería preciso respecto de la referencia).
+        const double aspectRatio = static_cast<double>(config.width) / config.height;
+        const double viewRadius = config.scale * std::hypot(aspectRatio, 1.0);
+        const double viewOffset = std::hypot(
+            model.nucleusReal - (config.centerX - referenceX).toDouble(),
+            model.nucleusImag - (config.centerY - referenceY).toDouble()
+        );
+
+        if (viewOffset > viewRadius + 2.0 * std::sqrt(sizeMagSq))
+        {
+            return model;
+        }
+
+        model.inverseSizeReal = config.minibrotSizeReal / sizeMagSq;
+        model.inverseSizeImag = -config.minibrotSizeImag / sizeMagSq;
+
+        struct VerifiedMinibrot
+        {
+            bool valid = false;
+            BigFloat x{};
+            BigFloat y{};
+            int period = 0;
+            bool passed = false;
+            bool bulbPassed = false;
+        };
+
+        // Único llamador: el hilo de fondo de main.cpp, de a un
+        // cuadro por vez (como el resto del estado de este archivo
+        // que vive entre llamadas).
+        static VerifiedMinibrot verified;
+
+        const bool sameMinibrot =
+            verified.valid &&
+            verified.period == config.minibrotPeriod &&
+            verified.x == config.minibrotX &&
+            verified.y == config.minibrotY;
+
+        if (!sameMinibrot)
+        {
+            const auto verifyStart = std::chrono::steady_clock::now();
+
+            verified.valid = true;
+            verified.x = config.minibrotX;
+            verified.y = config.minibrotY;
+            verified.period = config.minibrotPeriod;
+            verified.passed = verifyMinibrotModel(
+                model, config.minibrotSizeReal, config.minibrotSizeImag, config.minibrotPeriod, false, orbit
+            );
+            verified.bulbPassed = verified.passed && verifyMinibrotModel(
+                model, config.minibrotSizeReal, config.minibrotSizeImag, config.minibrotPeriod, true, orbit
+            );
+
+            const double verifyMs = 1000.0 * std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - verifyStart
+            ).count();
+
+            logError(
+                "[minicopia] interior periodo=" + std::to_string(config.minibrotPeriod)
+                + " cardioide=" + (verified.passed ? "si" : "no")
+                + " bulbo=" + (verified.bulbPassed ? "si" : "no")
+                + " verificacion=" + std::to_string(static_cast<int>(verifyMs)) + "ms"
+            );
+        }
+
+        model.enabled = verified.passed;
+        model.bulbEnabled = verified.bulbPassed;
+        return model;
+    }
+
     // Deliberadamente SIN techo a cuántas veces puede rebasear un
     // mismo píxel, ni presupuesto compartido entre píxeles: se
     // probaron ambos (un tope por píxel y un presupuesto agregado
@@ -1676,6 +2114,7 @@ namespace
         const BigFloat& centerY,
         const ReferenceOrbit& orbit,
         const SkipGrid& skipGrid,
+        const MinibrotInteriorModel& minibrotInterior,
         int rowStart,
         int rowEnd,
         int colStart,
@@ -1827,6 +2266,14 @@ namespace
                 double dcImag = 0.0;
                 toDc(offsetX, offsetY, dcReal, dcImag);
 
+                const int index = py * width + px;
+
+                if (minibrotInterior.enabled && minibrotInterior.contains(dcReal, dcImag))
+                {
+                    pixelBuffer[index] = PixelData{INTERIOR_SENTINEL, 0.0, 0.0};
+                    continue;
+                }
+
                 const int tileX = px / SA_TILE_SIZE;
                 const int skipIterations = skipGrid.at(tileX, tileY);
 
@@ -1835,8 +2282,6 @@ namespace
 
                 const bool isNearBoundary =
                     centerEscape.iteration >= 4 && !centerInterior;
-
-                const int index = py * width + px;
 
                 if (centerInterior)
                 {
@@ -2014,6 +2459,7 @@ namespace
         double refOffsetImag,
         const ReferenceOrbit& orbit,
         const SkipGrid& skipGrid,
+        const MinibrotInteriorModel& minibrotInterior,
         unsigned int threadCount,
         std::vector<PixelData>& pixelBuffer,
         std::vector<PartialStats>& partials,
@@ -2029,7 +2475,7 @@ namespace
             [&](int row, int colStart, int colEnd, PartialStats& stats)
             {
                 generatePerturbationRows(
-                    config, centerX, centerY, orbit, skipGrid, row, row + 1, colStart, colEnd,
+                    config, centerX, centerY, orbit, skipGrid, minibrotInterior, row, row + 1, colStart, colEnd,
                     refOffsetReal, refOffsetImag, fallbackBudget, pixelBuffer, stats, cancelFlag
                 );
             }
@@ -2641,9 +3087,12 @@ MandelbrotResult generateMandelbrot(
             std::hypot(refOffsetReal, refOffsetImag)
         );
 
+        const MinibrotInteriorModel minibrotInterior =
+            buildMinibrotInteriorModel(config, centerX, centerY, orbit);
+
         runPerturbationGeneration(
             config, centerX, centerY, refOffsetReal, refOffsetImag, orbit, skipGrid,
-            threadCount, pixelBuffer, partials, cancelFlag
+            minibrotInterior, threadCount, pixelBuffer, partials, cancelFlag
         );
     }
     else

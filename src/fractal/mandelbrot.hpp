@@ -60,6 +60,21 @@ struct MandelbrotConfig
     // usa pocos: el recuadro es diminuto y el diálogo puede quedar
     // abierto mucho rato.
     unsigned int maxThreads = 0;
+
+    // Minicopia conocida cerca de la vista (la que encontró
+    // findMinibrotInView, con los mismos campos): su cuerpo principal
+    // es casi exactamente el cardioide del conjunto entero escalado y
+    // girado por el tamaño complejo, así que los píxeles bien adentro
+    // se pintan de negro sin iterar. Cerca de la minicopia son los
+    // que corren maxIterations completas. Se verifica con Newton
+    // antes de usarlo (ver generateMandelbrot); sin minicopia, o si
+    // la verificación falla, todo se calcula como siempre.
+    bool hasMinibrot = false;
+    BigFloat minibrotX{};
+    BigFloat minibrotY{};
+    int minibrotPeriod = 0;
+    double minibrotSizeReal = 0.0;
+    double minibrotSizeImag = 0.0;
 };
 
 struct MandelbrotResult

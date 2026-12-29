@@ -465,7 +465,7 @@ namespace
     // Orden de la serie de Taylor de dz_n en función de dc (ver
     // "Series approximation" más abajo): cuántos coeficientes
     // (dc¹ hasta dc^SA_ORDER) se llevan por iteración de la órbita
-    // de referencia. Subido de 3 a 8, y luego a 10: con más
+    // de referencia. Subido de 3 a 8, luego a 10 y a 32: con más
     // términos, la serie sigue siendo válida (el término de mayor
     // orden sigue siendo despreciable frente al lineal) durante más
     // iteraciones antes de cortar, así que se puede saltar bien más
@@ -480,13 +480,22 @@ namespace
     //
     // El salto de 8 a 10 se midió con el salto por tile (ver
     // buildSkipGrid) en el target más profundo del proyecto: el
-    // salto de la esquina más lejana (el peor caso, el que antes
-    // quedaba atado a un salto chico) pasó de 2667 a 3930 sobre una
-    // órbita de 5292 pasos — un 47% más, sin ningún costo extra de
-    // construcción medible. De 10 a 12 el beneficio adicional fue
-    // insignificante (3930 a 3936) — rendimientos decrecientes;
-    // orden 10 es el punto de mejor relación beneficio/costo medido.
-    constexpr int SA_ORDER = 10;
+    // salto de la esquina más lejana pasó de 2667 a 3930 sobre una
+    // órbita de 5292 pasos. De 10 a 12 parecía no dar nada más
+    // (3930 a 3936), pero esa medición era solo la de la peor
+    // esquina; además, más allá de orden ~16 los coeficientes crudos
+    // desbordaban el double a 1e-17 (de ahí ReferenceOrbit::saScale).
+    // Ya escalados, medido en cinco vistas profundas reales (3e-14 a
+    // 7e-18, contando las iteraciones que corre cada píxel después
+    // del salto): orden 10 → 1279/1656/1930/2950/4889, orden 24 →
+    // 224/1607/802/2142/4152, orden 32 → 133/1571/648/1983/3604, sin
+    // diferencias de precisión contra un cálculo sin serie. Orden 48
+    // daba ~10% más, pero sube la memoria de la órbita (2·SA_ORDER
+    // doubles por paso: con orden 32 son 512 bytes, ~60 MB con
+    // MAX_ITERATIONS_CAP de main.cpp) y el costo de una órbita nueva
+    // en cada cambio de centro (orden 32: +10 ms sobre ~100 ms de
+    // BigFloat; orden 48: +25 ms).
+    constexpr int SA_ORDER = 32;
 
     struct ReferenceOrbit
     {
@@ -497,9 +506,35 @@ namespace
         // dc — ver "Series approximation" más abajo. Misma
         // indexación que zReal/zImag: el índice n corresponde a la
         // iteración n+1, y saReal[n][k]/saImag[n][k] es el
-        // coeficiente de dc^(k+1) en dz_{n+1}.
+        // coeficiente de u^(k+1) en dz_{n+1}, con u = dc/saScale.
         std::vector<std::array<double, SA_ORDER>> saReal;
         std::vector<std::array<double, SA_ORDER>> saImag;
+
+        // Escala de la serie (una potencia de 2 cercana a la escala
+        // del fotograma, ver ReferenceOrbitCache). El coeficiente
+        // "crudo" de dc^(k+1) crece como 1/radio^(k+1): a 1e-18 el
+        // de orden 16 ronda 1e288 y el de orden 20 desborda el
+        // double — medido: con orden 20 sin escalar, la derivada de
+        // la serie salía infinita y el sombreado desaparecía en dos
+        // tercios de la imagen. Guardar b_k = a_k·saScale^(k+1) deja
+        // todos los términos del orden de b_0 dentro de la zona
+        // donde la serie vale, a cualquier profundidad. 1 = sin
+        // escalar (computeReferenceOrbit).
+        double saScale = 1.0;
+
+        // Para cada paso n, el máximo hasta n (inclusive) de
+        // log(|a_alto|/|a_lineal|), con a_k el coeficiente crudo de
+        // dc^(k+1): la serie truncada vale en n para un |dc| dado
+        // mientras log(|a_alto|·|dc|^SA_ORDER / (|a_lineal|·|dc|))
+        // no pase log(SA_TOLERANCE), es decir mientras este valor no
+        // pase log(SA_TOLERANCE) - (SA_ORDER-1)·log|dc|. Como es un
+        // máximo acumulado no decrece, y el salto de un tile (ver
+        // computeSeriesApproxSkip) es una búsqueda binaria en vez de
+        // un recorrido de la órbita entera con logaritmos por paso:
+        // con ~1000 tiles a resolución completa y miles de pasos,
+        // ese recorrido costaba cientos de ms por fotograma con la
+        // serie de orden alto.
+        std::vector<double> saTruncationLog;
     };
 
     // Estado "en curso" de la iteración de la órbita de referencia:
@@ -522,6 +557,19 @@ namespace
         // ya no tiene más pasos que dar.
         bool terminated = false;
     };
+
+    // Los coeficientes de orden alto arrancan diminutos al escalar
+    // con saScale^(k+1) (a 1e-18, el factor de orden 20 es 1e-360):
+    // por debajo de esto ya son números desnormalizados, que la CPU
+    // procesa decenas de veces más lento, y su aporte es nulo frente
+    // a b_0 (que nunca baja de ~saScale). Cero exacto no cambia nada
+    // del resultado y mantiene rápida la extensión de la órbita.
+    constexpr double SA_COEFFICIENT_FLUSH = 1e-280;
+
+    double flushTinyCoefficient(double value)
+    {
+        return std::abs(value) < SA_COEFFICIENT_FLUSH ? 0.0 : value;
+    }
 
     // Agrega a `orbit` los pasos que falten entre su longitud
     // actual y `maxIterations`, continuando desde `state` (en vez
@@ -548,6 +596,7 @@ namespace
             orbit.zImag.reserve(maxIterations);
             orbit.saReal.reserve(maxIterations);
             orbit.saImag.reserve(maxIterations);
+            orbit.saTruncationLog.reserve(maxIterations);
         }
 
         for (int i = startI; i < maxIterations; ++i)
@@ -573,18 +622,41 @@ namespace
                 double convReal = 0.0;
                 double convImag = 0.0;
 
-                for (int i = 0; i < k; ++i)
+                // La convolución es simétrica (el par i,j aporta lo
+                // mismo que j,i): se suma cada par una vez y se duplica,
+                // más el término del medio cuando i = j. Con SA_ORDER
+                // alto es la mitad de multiplicaciones por paso.
+                const int pairSum = k - 1;
+
+                for (int i = 0; 2 * i < pairSum; ++i)
                 {
-                    const int j = k - 1 - i;
+                    const int j = pairSum - i;
                     convReal += state.saReal[i] * state.saReal[j] - state.saImag[i] * state.saImag[j];
                     convImag += state.saReal[i] * state.saImag[j] + state.saImag[i] * state.saReal[j];
                 }
 
-                newSaReal[k] = 2.0 * (zxOld * state.saReal[k] - zyOld * state.saImag[k]) + convReal;
-                newSaImag[k] = 2.0 * (zxOld * state.saImag[k] + zyOld * state.saReal[k]) + convImag;
+                convReal *= 2.0;
+                convImag *= 2.0;
+
+                if (pairSum >= 0 && pairSum % 2 == 0)
+                {
+                    const int i = pairSum / 2;
+                    convReal += state.saReal[i] * state.saReal[i] - state.saImag[i] * state.saImag[i];
+                    convImag += 2.0 * state.saReal[i] * state.saImag[i];
+                }
+
+                newSaReal[k] = flushTinyCoefficient(
+                    2.0 * (zxOld * state.saReal[k] - zyOld * state.saImag[k]) + convReal
+                );
+                newSaImag[k] = flushTinyCoefficient(
+                    2.0 * (zxOld * state.saImag[k] + zyOld * state.saReal[k]) + convImag
+                );
             }
 
-            newSaReal[0] += 1.0;
+            // El "+dc" de z²+c: en la variable u = dc/saScale, dc es
+            // saScale·u, así que aporta saScale al coeficiente lineal.
+            // Con saScale = 1 es la recurrencia de siempre.
+            newSaReal[0] += orbit.saScale;
 
             state.saReal = newSaReal;
             state.saImag = newSaImag;
@@ -602,6 +674,42 @@ namespace
             orbit.zImag.push_back(zyd);
             orbit.saReal.push_back(state.saReal);
             orbit.saImag.push_back(state.saImag);
+
+            // Ver ReferenceOrbit::saTruncationLog. En unidades de dc
+            // crudo (se descuenta saScale), así no depende de la escala
+            // con la que se guardaron los coeficientes.
+            const double linearMag = std::hypot(state.saReal[0], state.saImag[0]);
+            const double highMag = std::hypot(state.saReal[SA_ORDER - 1], state.saImag[SA_ORDER - 1]);
+
+            double truncationLog;
+
+            if (!std::isfinite(linearMag) || !std::isfinite(highMag))
+            {
+                // Los coeficientes de orden alto crecen mucho más
+                // rápido que los de orden bajo (cada uno se realimenta
+                // de productos de los anteriores): aun escalados, más
+                // allá del radio de la serie pueden desbordar el
+                // double. Infinito = la serie no vale desde acá para
+                // ningún dc.
+                truncationLog = std::numeric_limits<double>::infinity();
+            }
+            else if (highMag == 0.0)
+            {
+                truncationLog = -std::numeric_limits<double>::infinity();
+            }
+            else
+            {
+                truncationLog =
+                    std::log(highMag) - std::log(std::max(linearMag, 1e-300)) -
+                    (SA_ORDER - 1) * std::log(orbit.saScale);
+            }
+
+            if (!orbit.saTruncationLog.empty())
+            {
+                truncationLog = std::max(truncationLog, orbit.saTruncationLog.back());
+            }
+
+            orbit.saTruncationLog.push_back(truncationLog);
 
             if (zxd * zxd + zyd * zyd > 4.0)
             {
@@ -658,13 +766,22 @@ namespace
     // seguro.
     // --------------------------------------------------------
 
+    // Cuánto puede alejarse (en potencias de 2) la escala del
+    // fotograma de ReferenceOrbit::saScale antes de reescalar los
+    // coeficientes guardados. 2^8 por lado deja los términos de
+    // orden alto dentro de un factor 256^SA_ORDER de su tamaño ideal,
+    // lejísimos del desborde, y el zoom (menos de 2x por fotograma)
+    // reescala cada varios fotogramas en vez de en todos.
+    constexpr int SA_SCALE_EXPONENT_SLACK = 8;
+
     class ReferenceOrbitCache
     {
     public:
         const ReferenceOrbit& getOrbit(
             const BigFloat& centerX,
             const BigFloat& centerY,
-            int maxIterations
+            int maxIterations,
+            double frameScale
         )
         {
             const bool sameCenter =
@@ -672,13 +789,30 @@ namespace
                 centerX == centerX_ &&
                 centerY == centerY_;
 
-            if (!sameCenter)
+            // Potencia de 2 exacta: así el reescalado de abajo
+            // multiplica por potencias de 2 y no redondea nada.
+            const int wantedExponent =
+                frameScale > 0.0 && std::isfinite(frameScale) ? std::ilogb(frameScale) : 0;
+            const int exponentGap = std::abs(wantedExponent - std::ilogb(orbit_.saScale));
+
+            // Un salto de escala enorme con el mismo centro (en la
+            // práctica no pasa: cada eslabón arranca con otro centro)
+            // haría desbordar los factores (nueva/vieja)^(k+1) del
+            // reescalado; ahí sale más seguro recalcular la órbita.
+            const bool rescaleTooFar = exponentGap * SA_ORDER > 600;
+
+            if (!sameCenter || rescaleTooFar)
             {
                 centerX_ = centerX;
                 centerY_ = centerY;
                 valid_ = true;
                 orbit_ = ReferenceOrbit{};
                 state_ = ReferenceOrbitState{};
+                orbit_.saScale = std::ldexp(1.0, wantedExponent);
+            }
+            else if (exponentGap > SA_SCALE_EXPONENT_SLACK)
+            {
+                rescaleSeries(std::ldexp(1.0, wantedExponent));
             }
 
             extendReferenceOrbit(orbit_, state_, centerX, centerY, maxIterations);
@@ -687,6 +821,46 @@ namespace
         }
 
     private:
+        // b_k = a_k·saScale^(k+1), así que pasar a otra escala es
+        // multiplicar cada b_k por (nueva/vieja)^(k+1): un recorrido
+        // lineal de lo ya calculado, sin repetir la órbita en BigFloat.
+        void rescaleSeries(double newScale)
+        {
+            const double ratio = newScale / orbit_.saScale;
+
+            std::array<double, SA_ORDER> factors;
+            double factor = ratio;
+
+            for (int k = 0; k < SA_ORDER; ++k)
+            {
+                factors[k] = factor;
+                factor *= ratio;
+            }
+
+            auto rescale = [&](std::array<double, SA_ORDER>& coefficients)
+            {
+                for (int k = 0; k < SA_ORDER; ++k)
+                {
+                    coefficients[k] = flushTinyCoefficient(coefficients[k] * factors[k]);
+                }
+            };
+
+            for (auto& coefficients : orbit_.saReal)
+            {
+                rescale(coefficients);
+            }
+
+            for (auto& coefficients : orbit_.saImag)
+            {
+                rescale(coefficients);
+            }
+
+            rescale(state_.saReal);
+            rescale(state_.saImag);
+
+            orbit_.saScale = newScale;
+        }
+
         BigFloat centerX_{};
         BigFloat centerY_{};
         bool valid_ = false;
@@ -736,58 +910,33 @@ namespace
         int maxIterations
     )
     {
-        const int refLength = static_cast<int>(orbit.zReal.size());
+        const int refLength = static_cast<int>(orbit.saTruncationLog.size());
         const int searchLimit = std::min(refLength, maxIterations);
 
-        // dc^SA_ORDER de la esquina (el término de mayor orden que
-        // la serie trunca), para comparar contra el término lineal
-        // más abajo.
-        double dcPowReal = cornerDcReal;
-        double dcPowImag = cornerDcImag;
+        // Solo importan los módulos: el término lineal es
+        // |a_lineal|·|dc| y el de mayor orden |a_alto|·|dc|^SA_ORDER,
+        // comparados en logaritmos (|dc|^SA_ORDER se sale del rango
+        // del double con órdenes altos aunque el término completo
+        // no). Ver ReferenceOrbit::saTruncationLog.
+        const double cornerMagnitude = std::hypot(cornerDcReal, cornerDcImag);
 
-        for (int p = 1; p < SA_ORDER; ++p)
+        if (!(cornerMagnitude > 0.0) || !std::isfinite(cornerMagnitude))
         {
-            const double newReal = dcPowReal * cornerDcReal - dcPowImag * cornerDcImag;
-            const double newImag = dcPowReal * cornerDcImag + dcPowImag * cornerDcReal;
-            dcPowReal = newReal;
-            dcPowImag = newImag;
+            return 0;
         }
 
-        int safeSkip = 0;
+        const double threshold =
+            std::log(SA_TOLERANCE) - (SA_ORDER - 1) * std::log(cornerMagnitude);
 
-        for (int n = 0; n < searchLimit; ++n)
-        {
-            const double term1Real = orbit.saReal[n][0] * cornerDcReal - orbit.saImag[n][0] * cornerDcImag;
-            const double term1Imag = orbit.saReal[n][0] * cornerDcImag + orbit.saImag[n][0] * cornerDcReal;
+        // Primer paso donde la serie deja de valer: los pasos
+        // anteriores a ése (su índice) se pueden saltar.
+        const auto firstInvalid = std::upper_bound(
+            orbit.saTruncationLog.begin(),
+            orbit.saTruncationLog.begin() + searchLimit,
+            threshold
+        );
 
-            const double termHighReal =
-                orbit.saReal[n][SA_ORDER - 1] * dcPowReal - orbit.saImag[n][SA_ORDER - 1] * dcPowImag;
-            const double termHighImag =
-                orbit.saReal[n][SA_ORDER - 1] * dcPowImag + orbit.saImag[n][SA_ORDER - 1] * dcPowReal;
-
-            const double term1Mag = std::sqrt(term1Real * term1Real + term1Imag * term1Imag);
-            const double termHighMag = std::sqrt(termHighReal * termHighReal + termHighImag * termHighImag);
-
-            // Los coeficientes de orden alto crecen mucho más rápido
-            // que los de orden bajo (cada uno se realimenta de
-            // productos de los anteriores — ver computeReferenceOrbit),
-            // así que pueden desbordar un double bastante antes que
-            // Z o que los coeficientes de orden 1. Si eso pasa, la
-            // comparación de abajo con NaN/Inf sería falsa (nunca
-            // mayor que nada) y seguiría extendiendo el salto sobre
-            // una región ya inválida — cortar acá lo evita.
-            if (!std::isfinite(term1Mag) || !std::isfinite(termHighMag))
-            {
-                break;
-            }
-
-            if (termHighMag > SA_TOLERANCE * std::max(term1Mag, 1e-300))
-            {
-                break;
-            }
-
-            safeSkip = n + 1;
-        }
+        const int safeSkip = static_cast<int>(firstInvalid - orbit.saTruncationLog.begin());
 
         return safeSkip >= SA_MIN_USEFUL_SKIP ? safeSkip : 0;
     }
@@ -1011,7 +1160,7 @@ namespace
             const std::array<double, SA_ORDER>& sa = orbit.saReal[s - 1];
             const std::array<double, SA_ORDER>& saIm = orbit.saImag[s - 1];
 
-            // Evalúa dz_S(dc) = Σ_k sa[k]·dc^(k+1) por Horner (mismo
+            // Evalúa dz_S = Σ_k sa[k]·u^(k+1) por Horner (mismo
             // resultado que expandir cada potencia de dc por
             // separado, con O(SA_ORDER) multiplicaciones complejas
             // en vez de precalcular dc², dc³, ... una por una) y, en
@@ -1020,6 +1169,13 @@ namespace
             // computeLightingNormal: da la derivada correcta en el
             // punto de salto sin necesitar una serie aparte solo
             // para la iluminación.
+            //
+            // Los coeficientes son de u = dc/saScale (ver
+            // ReferenceOrbit::saScale); saScale es potencia de 2, así
+            // que pasar de dc a u no redondea.
+            const double uReal = dcReal / orbit.saScale;
+            const double uImag = dcImag / orbit.saScale;
+
             double accReal = sa[SA_ORDER - 1];
             double accImag = saIm[SA_ORDER - 1];
 
@@ -1028,23 +1184,24 @@ namespace
 
             for (int k = SA_ORDER - 2; k >= 0; --k)
             {
-                const double newAccReal = accReal * dcReal - accImag * dcImag + sa[k];
-                const double newAccImag = accReal * dcImag + accImag * dcReal + saIm[k];
+                const double newAccReal = accReal * uReal - accImag * uImag + sa[k];
+                const double newAccImag = accReal * uImag + accImag * uReal + saIm[k];
                 accReal = newAccReal;
                 accImag = newAccImag;
 
                 const double coeff = static_cast<double>(k + 1);
-                const double newAccDReal = accDReal * dcReal - accDImag * dcImag + coeff * sa[k];
-                const double newAccDImag = accDReal * dcImag + accDImag * dcReal + coeff * saIm[k];
+                const double newAccDReal = accDReal * uReal - accDImag * uImag + coeff * sa[k];
+                const double newAccDImag = accDReal * uImag + accDImag * uReal + coeff * saIm[k];
                 accDReal = newAccDReal;
                 accDImag = newAccDImag;
             }
 
-            dzReal = accReal * dcReal - accImag * dcImag;
-            dzImag = accReal * dcImag + accImag * dcReal;
+            dzReal = accReal * uReal - accImag * uImag;
+            dzImag = accReal * uImag + accImag * uReal;
 
-            dr = accDReal;
-            di = accDImag;
+            // d(dz)/d(dc) = d(dz)/du · du/dc = (Horner en u) / saScale.
+            dr = accDReal / orbit.saScale;
+            di = accDImag / orbit.saScale;
 
             zr = orbit.zReal[s - 1];
             zi = orbit.zImag[s - 1];
@@ -2466,7 +2623,7 @@ MandelbrotResult generateMandelbrot(
         const auto referenceStart = std::chrono::steady_clock::now();
 
         const ReferenceOrbit& orbit = referenceOrbitCache.getOrbit(
-            centerX, centerY, config.maxIterations
+            centerX, centerY, config.maxIterations, config.scale
         );
 
         referenceSeconds = std::chrono::duration<double>(

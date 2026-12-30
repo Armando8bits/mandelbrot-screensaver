@@ -67,6 +67,8 @@ copy build\FractalScreensaver.exe %SystemRoot%\System32\FractalScreensaver.scr
 
 Después se elige en *Configuración → Personalización → Pantalla de bloqueo → Protector de pantalla*, donde el recuadro de muestra ya lo va mostrando.
 
+El archivo `.scr` funciona por sí solo: la biblioteca de C++, GLFW, GLEW y los shaders van dentro del ejecutable. Se puede copiar igual a otra PC con Windows de 64 bits, y no hace falta tener instalado Visual Studio ni el "Visual C++ Redistributable". Lo único que necesita es una tarjeta de video con OpenGL 3.3 y su controlador instalado. Si falta, al arrancar avisa con una ventana de mensaje que dice qué instalar.
+
 ## Contribuciones
 
 Este es un proyecto personal hecho como hobby, pero el repositorio es público y toda ayuda es bienvenida — no hace falta ser experto en fractales ni en C++ para aportar algo útil. Algunas formas concretas de ayudar:

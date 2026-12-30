@@ -10,6 +10,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Biblioteca de C++ de MSVC dentro del ejecutable (/MT en vez de
+# /MD), también en GLFW y GLEW: el protector instalado no depende
+# del "Visual C++ Redistributable", así que funciona en una PC sin
+# Visual Studio ni ese paquete. Tiene que ir antes de crear
+# cualquier objetivo.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 include(FetchContent)
 
 # ------------------------------------------------------------
@@ -26,6 +33,7 @@ FetchContent_Declare(
 set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+set(USE_MSVC_RUNTIME_LIBRARY_DLL OFF CACHE BOOL "" FORCE)
 
 FetchContent_MakeAvailable(glfw)
 
@@ -86,6 +94,19 @@ add_executable(
     src/renderer/renderer.hpp
     src/renderer/overlayfont.hpp
 )
+
+# Subsistema Windows: sin esto Windows abre una ventana de consola
+# junto al protector (también en la vista previa del selector).
+# main() sigue siendo el punto de entrada. Sin consola, los errores
+# al arrancar se avisan con una ventana de mensaje (ver showError en
+# main.cpp).
+if(WIN32)
+    set_target_properties(FractalScreensaver PROPERTIES WIN32_EXECUTABLE ON)
+
+    if(MSVC)
+        target_link_options(FractalScreensaver PRIVATE /ENTRY:mainCRTStartup)
+    endif()
+endif()
 
 # ------------------------------------------------------------
 # Includes

@@ -1034,6 +1034,76 @@ namespace
             state->exitRequested = true;
         }
     }
+
+    // --------------------------------------------------------
+    // Errores al arrancar
+    //
+    // El protector corre sin consola (subsistema Windows, ver
+    // CMakeLists.txt): un error que solo se escribiera en std::cerr
+    // no lo vería nadie, y el protector simplemente no aparecería.
+    // El caso esperable es una PC sin OpenGL 3.3 (sin controlador de
+    // video instalado, o una tarjeta muy vieja): se avisa con una
+    // ventana de mensaje que dice qué hacer.
+    // --------------------------------------------------------
+
+    // Último error informado por GLFW (por ejemplo "WGL: The driver
+    // does not appear to support OpenGL"), para el detalle técnico.
+    std::string lastGlfwError;
+
+    void onGlfwError(int code, const char* description)
+    {
+        lastGlfwError = description != nullptr ? description : "";
+        logError("GLFW " + std::to_string(code) + ": " + lastGlfwError);
+    }
+
+    // En la vista previa no se muestra la ventana: aparecería cada
+    // vez que se abre el selector de protectores. Ahí solo queda en
+    // el registro.
+    void showError(const std::string& text, bool previewMode)
+    {
+        logError("Error mostrado: " + text);
+
+#ifdef _WIN32
+        if (previewMode)
+        {
+            return;
+        }
+
+        const auto widen = [](const std::string& utf8)
+        {
+            const int length = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+            std::wstring wide(static_cast<size_t>(std::max(length, 1)), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, wide.data(), length);
+            wide.resize(static_cast<size_t>(std::max(length - 1, 0)));
+            return wide;
+        };
+
+        MessageBoxW(
+            nullptr, widen(text).c_str(), L"Fractal Screensaver",
+            MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND
+        );
+#else
+        (void)previewMode;
+        std::cerr << text << "\n";
+#endif
+    }
+
+    std::string openGlErrorText(const std::string& step)
+    {
+        std::string text =
+            "No se pudo iniciar el protector de pantalla: " + step + ".\n\n"
+            "Necesita una tarjeta de video compatible con OpenGL 3.3 o superior, "
+            "con su controlador instalado. Instale el controlador de video más "
+            "reciente desde la página del fabricante (NVIDIA, AMD o Intel) y "
+            "vuelva a intentarlo.";
+
+        if (!lastGlfwError.empty())
+        {
+            text += "\n\nDetalle técnico: " + lastGlfwError;
+        }
+
+        return text;
+    }
 }
 
 int main(int argc, char** argv)
@@ -1112,9 +1182,11 @@ int main(int argc, char** argv)
     // Inicializar GLFW
     // --------------------------------------------------------
 
+    glfwSetErrorCallback(onGlfwError);
+
     if (!glfwInit())
     {
-        std::cerr << "Error: no se pudo inicializar GLFW\n";
+        showError(openGlErrorText("no se pudo inicializar el sistema de ventanas (GLFW)"), previewMode);
         return -1;
     }
 
@@ -1167,8 +1239,8 @@ int main(int argc, char** argv)
 
         if (!mode)
         {
-            std::cerr << "Error: no se pudo obtener el monitor\n";
             glfwTerminate();
+            showError("No se pudo iniciar el protector de pantalla: no se encontró ningún monitor.", previewMode);
             return -1;
         }
 
@@ -1183,8 +1255,8 @@ int main(int argc, char** argv)
 
     if (!window)
     {
-        std::cerr << "Error: no se pudo crear la ventana\n";
         glfwTerminate();
+        showError(openGlErrorText("no se pudo crear la ventana de OpenGL 3.3"), previewMode);
         return -1;
     }
 
@@ -1211,9 +1283,9 @@ int main(int argc, char** argv)
 
     if (glewInit() != GLEW_OK)
     {
-        std::cerr << "Error: no se pudo inicializar GLEW\n";
         glfwDestroyWindow(window);
         glfwTerminate();
+        showError(openGlErrorText("no se pudieron cargar las funciones de OpenGL"), previewMode);
         return -1;
     }
 
@@ -1268,6 +1340,10 @@ int main(int argc, char** argv)
     // fractal_screensaver_error.log en vez de desaparecer sin
     // explicación.
     // --------------------------------------------------------
+
+    // Mensaje de un error fatal, para mostrarlo después de cerrar la
+    // ventana de pantalla completa (si no, quedaría tapado).
+    std::string fatalError;
 
     try
     {
@@ -2290,14 +2366,29 @@ int main(int argc, char** argv)
     catch (const std::exception& e)
     {
         logError(std::string("Fatal: ") + e.what());
+        fatalError = e.what();
     }
     catch (...)
     {
         logError("Fatal: excepción desconocida");
+        fatalError = "excepción desconocida";
     }
 
     glfwDestroyWindow(window);
     glfwTerminate();
+
+    if (!fatalError.empty())
+    {
+        // Un shader que no compila es lo más probable acá, y también
+        // se arregla actualizando el controlador de video.
+        showError(
+            "El protector de pantalla se detuvo por un error:\n\n" + fatalError +
+            "\n\nSi menciona shaders u OpenGL, instale el controlador de video más "
+            "reciente desde la página del fabricante (NVIDIA, AMD o Intel).",
+            previewMode
+        );
+        return 1;
+    }
 
     return 0;
 }

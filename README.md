@@ -67,6 +67,8 @@ copy build\FractalScreensaver.exe %SystemRoot%\System32\FractalScreensaver.scr
 
 Then pick it under *Settings → Personalization → Lock screen → Screen saver*, where the sample box already shows it running.
 
+The `.scr` file is self-contained: the C++ runtime, GLFW, GLEW and the shaders are built into the executable. It can be copied as-is to another 64-bit Windows PC, without Visual Studio or the "Visual C++ Redistributable". All it needs is a graphics card with OpenGL 3.3 and its driver installed. If that's missing, it shows a message box at startup that says what to install.
+
 ## Contributing
 
 This is a personal hobby project, but the repository is public and any help is welcome — you don't need to be a fractal or C++ expert to contribute something useful. Some concrete ways to help:

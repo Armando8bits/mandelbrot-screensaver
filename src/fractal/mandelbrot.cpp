@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cmath>
 #include <complex>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -23,6 +25,23 @@
 #include <windows.h>
 #endif
 #include <vector>
+
+// La perturbación itera de a 4 píxeles con AVX2 cuando el procesador
+// lo tiene (ver iteratePerturbationAvx2): se compila siempre, sin
+// /arch:AVX2, y se elige en tiempo de ejecución, así el ejecutable
+// sigue andando en procesadores sin AVX2.
+#if defined(_M_X64) || defined(__x86_64__)
+#define FRACTAL_HAS_AVX2_PATH 1
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define FRACTAL_TARGET_AVX2
+#else
+#define FRACTAL_TARGET_AVX2 __attribute__((target("avx2")))
+#endif
+#else
+#define FRACTAL_HAS_AVX2_PATH 0
+#endif
 
 
 namespace
@@ -503,6 +522,11 @@ namespace
         std::vector<double> zReal;
         std::vector<double> zImag;
 
+        // Los mismos valores intercalados (re0, im0, re1, im1, ...):
+        // iteratePerturbationAvx2 lee cada Z_n de un carril con una
+        // sola carga de 16 bytes.
+        std::vector<double> zPairs;
+
         // Coeficientes de la serie de Taylor de dz_n en función de
         // dc — ver "Series approximation" más abajo. Misma
         // indexación que zReal/zImag: el índice n corresponde a la
@@ -595,6 +619,7 @@ namespace
         {
             orbit.zReal.reserve(maxIterations);
             orbit.zImag.reserve(maxIterations);
+            orbit.zPairs.reserve(2 * static_cast<size_t>(maxIterations));
             orbit.saReal.reserve(maxIterations);
             orbit.saImag.reserve(maxIterations);
             orbit.saTruncationLog.reserve(maxIterations);
@@ -673,6 +698,8 @@ namespace
 
             orbit.zReal.push_back(zxd);
             orbit.zImag.push_back(zyd);
+            orbit.zPairs.push_back(zxd);
+            orbit.zPairs.push_back(zyd);
             orbit.saReal.push_back(state.saReal);
             orbit.saImag.push_back(state.saImag);
 
@@ -1558,12 +1585,25 @@ namespace
     // devolver un punto "escapado" con datos basura. Antes de
     // llegar a necesitar ese presupuesto, ver "Rebasing" más abajo:
     // resuelve la MAYORÍA de las cancelaciones sin BigFloat.
-    PerturbationResult computeEscapePerturbation(
+    // Estado de un píxel al empezar a iterar la perturbación: en n=0
+    // con dz=0, o en n=skipIterations evaluando la serie (ver más
+    // abajo). Compartido por computeEscapePerturbation y por la
+    // versión de a 4 píxeles (iteratePerturbationAvx2).
+    struct PerturbationStart
+    {
+        double zr = 0.0;
+        double zi = 0.0;
+        double dzReal = 0.0;
+        double dzImag = 0.0;
+        double dr = 0.0;
+        double di = 0.0;
+        int startN = 0;
+    };
+
+    PerturbationStart startPerturbation(
         double dcReal,
         double dcImag,
         const ReferenceOrbit& orbit,
-        int maxIterations,
-        bool allowFallback,
         int skipIterations
     )
     {
@@ -1646,6 +1686,28 @@ namespace
 
             startN = s;
         }
+
+        return PerturbationStart{zr, zi, dzReal, dzImag, dr, di, startN};
+    }
+
+    PerturbationResult computeEscapePerturbation(
+        double dcReal,
+        double dcImag,
+        const ReferenceOrbit& orbit,
+        int maxIterations,
+        bool allowFallback,
+        int skipIterations
+    )
+    {
+        const PerturbationStart start = startPerturbation(dcReal, dcImag, orbit, skipIterations);
+
+        double zr = start.zr;
+        double zi = start.zi;
+        double dzReal = start.dzReal;
+        double dzImag = start.dzImag;
+        double dr = start.dr;
+        double di = start.di;
+        const int startN = start.startN;
 
         const int refLength = static_cast<int>(orbit.zReal.size());
 
@@ -1845,6 +1907,439 @@ namespace
 
         return PerturbationResult{ EscapeResult{maxIterations, zr + dzReal, zi + dzImag}, false };
     }
+
+    // --------------------------------------------------------
+    // Perturbación de a 4 píxeles (AVX2)
+    //
+    // Una iteración de computeEscapePerturbation es una cadena de
+    // multiplicaciones y sumas donde cada paso espera al anterior:
+    // el procesador pasa la mayor parte del tiempo esperando
+    // resultados, no calculando. iteratePerturbationAvx2 lleva 4
+    // píxeles independientes en los 4 carriles de un registro AVX2:
+    // las mismas instrucciones avanzan los 4 a la vez.
+    //
+    // Hace exactamente las mismas operaciones, en el mismo orden y
+    // sin FMA (que redondea distinto), que computeEscapePerturbation:
+    // el resultado de cada píxel es idéntico bit a bit. Lo raro
+    // (rebase, fin de la referencia, reescalar la derivada) se aplica
+    // con máscaras solo cuando algún carril lo necesita. Cuando un
+    // píxel termina (escapa, cierra un ciclo, llega a maxIterations o
+    // pide fallback), se entrega su resultado y el carril pasa al
+    // píxel siguiente, así los 4 carriles siguen ocupados aunque cada
+    // píxel tarde distinto.
+    //
+    // nextTask(task) da el próximo píxel (false si no hay más);
+    // finish(task, result) recibe cada resultado y puede agregar
+    // píxeles nuevos (las submuestras de un píxel de borde).
+    // --------------------------------------------------------
+
+    struct PerturbationTask
+    {
+        double dcReal = 0.0;
+        double dcImag = 0.0;
+        int skipIterations = 0;
+        int id = 0;
+        bool allowFallback = false;
+    };
+
+    // Con FRACTAL_SCALAR=1 en el entorno se usa siempre el camino de
+    // a un píxel, para comparar las dos versiones sin recompilar.
+    bool useAvx2Perturbation()
+    {
+#if FRACTAL_HAS_AVX2_PATH
+        static const bool available = []
+        {
+            const char* forceScalar = std::getenv("FRACTAL_SCALAR");
+            if (forceScalar != nullptr && forceScalar[0] == '1')
+            {
+                return false;
+            }
+#if defined(_MSC_VER)
+            int info[4] = {};
+            __cpuid(info, 0);
+            if (info[0] < 7)
+            {
+                return false;
+            }
+            __cpuid(info, 1);
+            const bool osSavesYmm = (info[2] & (1 << 27)) != 0 && (_xgetbv(0) & 0x6) == 0x6;
+            const bool hasAvx = (info[2] & (1 << 28)) != 0;
+            __cpuidex(info, 7, 0);
+            const bool hasAvx2 = (info[1] & (1 << 5)) != 0;
+            return osSavesYmm && hasAvx && hasAvx2;
+#else
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("avx2") != 0;
+#endif
+        }();
+        return available;
+#else
+        return false;
+#endif
+    }
+
+#if FRACTAL_HAS_AVX2_PATH
+    template <typename NextTask, typename Finish>
+    FRACTAL_TARGET_AVX2 void iteratePerturbationAvx2(
+        const ReferenceOrbit& orbit,
+        int maxIterations,
+        NextTask&& nextTask,
+        Finish&& finish
+    )
+    {
+        constexpr int LANES = 4;
+
+        const int refLength = static_cast<int>(orbit.zReal.size());
+
+        if (refLength == 0)
+        {
+            PerturbationTask task;
+            while (nextTask(task))
+            {
+                finish(task, computeEscapePerturbation(
+                    task.dcReal, task.dcImag, orbit, maxIterations, task.allowFallback, task.skipIterations
+                ));
+            }
+            return;
+        }
+
+        // Estado de los carriles en memoria. Lo vectorial se lee a
+        // registros al empezar un tramo de iteraciones rápidas y se
+        // vuelve a escribir al salir; los contadores enteros de cada
+        // píxel (n, índice de referencia, iteraciones desde el último
+        // rebase, contador del chequeo de ciclo) no se tocan en el
+        // bucle rápido: avanzan todos juntos, así que alcanza con un
+        // solo contador k y sumarlo al salir.
+        alignas(32) double zr[LANES], zi[LANES], dzr[LANES], dzi[LANES];
+        alignas(32) double dr[LANES], di[LANES], dcr[LANES], dci[LANES];
+        alignas(32) double ckr[LANES], cki[LANES], ar[LANES], ai[LANES];
+        alignas(32) double active[LANES];
+        int n[LANES], ref[LANES], isr[LANES], ckc[LANES], ckp[LANES];
+        bool isActive[LANES], allow[LANES];
+        PerturbationTask tasks[LANES];
+
+        const double allOnes = []
+        {
+            double d;
+            const uint64_t bits = ~uint64_t{0};
+            std::memcpy(&d, &bits, sizeof(d));
+            return d;
+        }();
+
+        // Carga en el carril el próximo píxel; los que terminan antes
+        // de empezar (la serie ya los dejó en maxIterations) se
+        // entregan en el momento. Sin más píxeles, el carril queda
+        // inactivo: sigue iterando ceros (su máscara apaga todo lo que
+        // pudiera disparar) para no ramificar el bucle rápido.
+        const auto fill = [&](int lane) -> bool
+        {
+            PerturbationTask task;
+            while (nextTask(task))
+            {
+                const PerturbationStart start =
+                    startPerturbation(task.dcReal, task.dcImag, orbit, task.skipIterations);
+
+                if (start.startN >= maxIterations)
+                {
+                    finish(task, PerturbationResult{
+                        EscapeResult{maxIterations, start.zr + start.dzReal, start.zi + start.dzImag}, false
+                    });
+                    continue;
+                }
+
+                tasks[lane] = task;
+                zr[lane] = start.zr;
+                zi[lane] = start.zi;
+                dzr[lane] = start.dzReal;
+                dzi[lane] = start.dzImag;
+                dr[lane] = start.dr;
+                di[lane] = start.di;
+                dcr[lane] = task.dcReal;
+                dci[lane] = task.dcImag;
+                ckr[lane] = 0.0;
+                cki[lane] = 0.0;
+                active[lane] = allOnes;
+                isActive[lane] = true;
+                allow[lane] = task.allowFallback;
+                n[lane] = start.startN;
+                ref[lane] = start.startN;
+                isr[lane] = REBASE_MIN_ITERATIONS_BEFORE_RETRY;
+                ckc[lane] = 0;
+                ckp[lane] = 1;
+                return true;
+            }
+
+            zr[lane] = zi[lane] = dzr[lane] = dzi[lane] = 0.0;
+            dr[lane] = di[lane] = dcr[lane] = dci[lane] = 0.0;
+            ckr[lane] = cki[lane] = 0.0;
+            active[lane] = 0.0;
+            isActive[lane] = false;
+            allow[lane] = false;
+            n[lane] = ref[lane] = isr[lane] = ckc[lane] = 0;
+            ckp[lane] = 1;
+            return false;
+        };
+
+        int activeLanes = 0;
+        for (int lane = 0; lane < LANES; ++lane)
+        {
+            activeLanes += fill(lane) ? 1 : 0;
+        }
+
+        const double* pairs = orbit.zPairs.data();
+
+        const __m256d two = _mm256_set1_pd(2.0);
+        const __m256d one = _mm256_set1_pd(1.0);
+        const __m256d four = _mm256_set1_pd(4.0);
+        const __m256d glitchRatio = _mm256_set1_pd(GLITCH_MAGNITUDE_RATIO);
+        const __m256d derivativeLimit = _mm256_set1_pd(1e250);
+
+        while (activeLanes > 0)
+        {
+            // Cuántas iteraciones rápidas pueden correr antes de que
+            // algún carril necesite el camino lento por su contador:
+            // fin de la referencia (arriba de la iteración), o
+            // maxIterations / renovar el punto del chequeo de ciclo
+            // (al final).
+            int topEvent = std::numeric_limits<int>::max();
+            int endEvent = std::numeric_limits<int>::max();
+            for (int lane = 0; lane < LANES; ++lane)
+            {
+                topEvent = std::min(topEvent, refLength - ref[lane]);
+                if (isActive[lane])
+                {
+                    endEvent = std::min(endEvent, maxIterations - n[lane]);
+                    endEvent = std::min(endEvent, ckp[lane] - ckc[lane]);
+                }
+            }
+
+            __m256d ZR = _mm256_load_pd(zr), ZI = _mm256_load_pd(zi);
+            __m256d DZR = _mm256_load_pd(dzr), DZI = _mm256_load_pd(dzi);
+            __m256d DR = _mm256_load_pd(dr), DI = _mm256_load_pd(di);
+            const __m256d DCR = _mm256_load_pd(dcr), DCI = _mm256_load_pd(dci);
+            const __m256d CKR = _mm256_load_pd(ckr), CKI = _mm256_load_pd(cki);
+            const __m256d ACT = _mm256_load_pd(active);
+            __m256d AR = _mm256_setzero_pd(), AI = _mm256_setzero_pd();
+
+            const double* ref0 = pairs + 2 * static_cast<ptrdiff_t>(ref[0]);
+            const double* ref1 = pairs + 2 * static_cast<ptrdiff_t>(ref[1]);
+            const double* ref2 = pairs + 2 * static_cast<ptrdiff_t>(ref[2]);
+            const double* ref3 = pairs + 2 * static_cast<ptrdiff_t>(ref[3]);
+
+            int k = 0;
+            bool stoppedAtTop = false;
+
+            for (;;)
+            {
+                if (k >= topEvent)
+                {
+                    stoppedAtTop = true;
+                    break;
+                }
+
+                const __m256d zFullR = _mm256_add_pd(ZR, DZR);
+                const __m256d zFullI = _mm256_add_pd(ZI, DZI);
+
+                // dz = 2·Z·dz + dz² + dc
+                const __m256d newDzR = _mm256_add_pd(
+                    _mm256_add_pd(
+                        _mm256_mul_pd(two, _mm256_sub_pd(_mm256_mul_pd(ZR, DZR), _mm256_mul_pd(ZI, DZI))),
+                        _mm256_sub_pd(_mm256_mul_pd(DZR, DZR), _mm256_mul_pd(DZI, DZI))
+                    ),
+                    DCR
+                );
+                const __m256d newDzI = _mm256_add_pd(
+                    _mm256_add_pd(
+                        _mm256_mul_pd(two, _mm256_add_pd(_mm256_mul_pd(ZR, DZI), _mm256_mul_pd(ZI, DZR))),
+                        _mm256_mul_pd(_mm256_mul_pd(two, DZR), DZI)
+                    ),
+                    DCI
+                );
+                DZR = newDzR;
+                DZI = newDzI;
+
+                const __m256d newDR = _mm256_add_pd(
+                    _mm256_mul_pd(two, _mm256_sub_pd(_mm256_mul_pd(zFullR, DR), _mm256_mul_pd(zFullI, DI))),
+                    one
+                );
+                const __m256d newDI =
+                    _mm256_mul_pd(two, _mm256_add_pd(_mm256_mul_pd(zFullR, DI), _mm256_mul_pd(zFullI, DR)));
+                DR = newDR;
+                DI = newDI;
+
+                // Z_ref de cada carril: (re, im) de dos carriles por
+                // registro y después se separan reales e imaginarios.
+                const ptrdiff_t offset = 2 * static_cast<ptrdiff_t>(k);
+                const __m256d pairs02 = _mm256_insertf128_pd(
+                    _mm256_castpd128_pd256(_mm_loadu_pd(ref0 + offset)), _mm_loadu_pd(ref2 + offset), 1
+                );
+                const __m256d pairs13 = _mm256_insertf128_pd(
+                    _mm256_castpd128_pd256(_mm_loadu_pd(ref1 + offset)), _mm_loadu_pd(ref3 + offset), 1
+                );
+                ZR = _mm256_unpacklo_pd(pairs02, pairs13);
+                ZI = _mm256_unpackhi_pd(pairs02, pairs13);
+                ++k;
+
+                AR = _mm256_add_pd(ZR, DZR);
+                AI = _mm256_add_pd(ZI, DZI);
+
+                const __m256d actualMagSq = _mm256_add_pd(_mm256_mul_pd(AR, AR), _mm256_mul_pd(AI, AI));
+                const __m256d dzMagSq = _mm256_add_pd(_mm256_mul_pd(DZR, DZR), _mm256_mul_pd(DZI, DZI));
+                const __m256d dMagSq = _mm256_add_pd(_mm256_mul_pd(DR, DR), _mm256_mul_pd(DI, DI));
+
+                // Lo que necesita el camino lento: cancelación (rebase
+                // o fallback), escape, derivada por reescalar, o un
+                // posible ciclo (z igual al punto guardado).
+                const __m256d rare = _mm256_and_pd(
+                    _mm256_or_pd(
+                        _mm256_or_pd(
+                            _mm256_cmp_pd(actualMagSq, _mm256_mul_pd(dzMagSq, glitchRatio), _CMP_LT_OQ),
+                            _mm256_cmp_pd(actualMagSq, four, _CMP_GT_OQ)
+                        ),
+                        _mm256_or_pd(
+                            _mm256_cmp_pd(dMagSq, derivativeLimit, _CMP_GT_OQ),
+                            _mm256_and_pd(_mm256_cmp_pd(AR, CKR, _CMP_EQ_OQ), _mm256_cmp_pd(AI, CKI, _CMP_EQ_OQ))
+                        )
+                    ),
+                    ACT
+                );
+
+                if (_mm256_movemask_pd(rare) != 0 || k >= endEvent)
+                {
+                    break;
+                }
+            }
+
+            _mm256_store_pd(zr, ZR); _mm256_store_pd(zi, ZI);
+            _mm256_store_pd(dzr, DZR); _mm256_store_pd(dzi, DZI);
+            _mm256_store_pd(dr, DR); _mm256_store_pd(di, DI);
+            _mm256_store_pd(ar, AR); _mm256_store_pd(ai, AI);
+
+            if (stoppedAtTop)
+            {
+                // k iteraciones completas, todas por el camino rápido.
+                // Después, el rebase de fin de referencia de
+                // computeEscapePerturbation, en todos los carriles.
+                for (int lane = 0; lane < LANES; ++lane)
+                {
+                    ref[lane] += k;
+                    n[lane] += k;
+                    isr[lane] += k;
+                    ckc[lane] += k;
+
+                    if (ref[lane] >= refLength)
+                    {
+                        dzr[lane] += zr[lane];
+                        dzi[lane] += zi[lane];
+                        zr[lane] = 0.0;
+                        zi[lane] = 0.0;
+                        ref[lane] = 0;
+                        isr[lane] = 0;
+                    }
+                }
+                continue;
+            }
+
+            // La última iteración llegó hasta leer Z y calcular z: lo
+            // que sigue es el resto de esa iteración, carril por
+            // carril, igual que en computeEscapePerturbation.
+            for (int lane = 0; lane < LANES; ++lane)
+            {
+                ref[lane] += k;
+                n[lane] += k - 1;
+                isr[lane] += k - 1;
+                ckc[lane] += k - 1;
+
+                if (!isActive[lane])
+                {
+                    continue;
+                }
+
+                const double dMagSq = dr[lane] * dr[lane] + di[lane] * di[lane];
+                if (dMagSq > 1e250)
+                {
+                    dr[lane] *= 1e-150;
+                    di[lane] *= 1e-150;
+                }
+
+                const double actualReal = ar[lane];
+                const double actualImag = ai[lane];
+                const double actualMagSq = actualReal * actualReal + actualImag * actualImag;
+                const double dzMagSq = dzr[lane] * dzr[lane] + dzi[lane] * dzi[lane];
+
+                bool done = false;
+                PerturbationResult result{};
+
+                if (dzMagSq > 0.0 && actualMagSq < dzMagSq * GLITCH_MAGNITUDE_RATIO
+                    && isr[lane] >= REBASE_MIN_ITERATIONS_BEFORE_RETRY)
+                {
+                    dzr[lane] = actualReal;
+                    dzi[lane] = actualImag;
+                    zr[lane] = 0.0;
+                    zi[lane] = 0.0;
+                    ref[lane] = 0;
+                    isr[lane] = 0;
+
+                    if (++n[lane] >= maxIterations)
+                    {
+                        result = PerturbationResult{EscapeResult{maxIterations, actualReal, actualImag}, false};
+                        done = true;
+                    }
+                }
+                else if (dzMagSq > 0.0 && actualMagSq < dzMagSq * GLITCH_MAGNITUDE_RATIO && allow[lane])
+                {
+                    result = PerturbationResult{EscapeResult{n[lane] + 1, actualReal, actualImag}, true};
+                    done = true;
+                }
+                else
+                {
+                    ++isr[lane];
+
+                    const bool dzResolved = dzMagSq > actualMagSq * 1e-20;
+
+                    if (dzResolved && actualReal == ckr[lane] && actualImag == cki[lane])
+                    {
+                        result = PerturbationResult{EscapeResult{maxIterations, actualReal, actualImag}, false};
+                        done = true;
+                    }
+                    else
+                    {
+                        if (++ckc[lane] >= ckp[lane])
+                        {
+                            ckc[lane] = 0;
+                            ckp[lane] *= 2;
+                            ckr[lane] = actualReal;
+                            cki[lane] = actualImag;
+                        }
+
+                        if (actualMagSq > 4.0)
+                        {
+                            const LightingNormal normal =
+                                computeLightingNormal(actualReal, actualImag, dr[lane], di[lane]);
+                            result = PerturbationResult{
+                                EscapeResult{n[lane] + 1, actualReal, actualImag, normal.re, normal.im}, false
+                            };
+                            done = true;
+                        }
+                        else if (++n[lane] >= maxIterations)
+                        {
+                            result = PerturbationResult{EscapeResult{maxIterations, actualReal, actualImag}, false};
+                            done = true;
+                        }
+                    }
+                }
+
+                if (done)
+                {
+                    finish(tasks[lane], result);
+                    activeLanes -= fill(lane) ? 0 : 1;
+                }
+            }
+        }
+
+        _mm256_zeroupper();
+    }
+#endif
 
     // Recalculo directo en BigFloat para los píxeles marcados como
     // glitch: más lento (aritmética de precisión arbitraria por
@@ -2174,14 +2669,10 @@ namespace
         // arriesgar que el fotograma entero se cuelgue.
         constexpr int MAX_FALLBACK_ITERATIONS = 500;
 
-        const auto resolvePixel = [&](double dcReal, double dcImag, int skipIterations) -> EscapeResult
+        // Resultado final de un píxel a partir del de la perturbación:
+        // corrige en BigFloat si pidió fallback.
+        const auto completePixel = [&](const PerturbationResult& result, double dcReal, double dcImag, int skipIterations) -> EscapeResult
         {
-            const bool allowFallback = fallbackBudget.load(std::memory_order_relaxed) > 0;
-
-            const PerturbationResult result = computeEscapePerturbation(
-                dcReal, dcImag, orbit, config.maxIterations, allowFallback, skipIterations
-            );
-
             // result.needsFallback solo puede ser true si
             // allowFallback ya era true (ver el parámetro en
             // computeEscapePerturbation): nunca vamos a encontrarnos
@@ -2243,7 +2734,188 @@ namespace
             return result.escape;
         };
 
+        const auto resolvePixel = [&](double dcReal, double dcImag, int skipIterations) -> EscapeResult
+        {
+            const bool allowFallback = fallbackBudget.load(std::memory_order_relaxed) > 0;
+
+            return completePixel(
+                computeEscapePerturbation(dcReal, dcImag, orbit, config.maxIterations, allowFallback, skipIterations),
+                dcReal, dcImag, skipIterations
+            );
+        };
+
         size_t localInterestingCount = 0;
+
+#if FRACTAL_HAS_AVX2_PATH
+        if (useAvx2Perturbation())
+        {
+            // Mismo resultado que el bucle de abajo, pero cada tramo se
+            // resuelve como una cola de píxeles para
+            // iteratePerturbationAvx2: primero los centros y, a medida
+            // que un centro resulta de borde, sus 3 submuestras. Cada
+            // píxel se termina igual que abajo (mismo orden de suma).
+            struct PendingPixel
+            {
+                int index = 0;
+                EscapeResult center{};
+                double samples[3] = {};
+                int samplesLeft = 0;
+            };
+
+            std::vector<PendingPixel> pending;
+            std::vector<PerturbationTask> queue;
+            pending.reserve(static_cast<size_t>(colEnd - colStart));
+            queue.reserve(static_cast<size_t>(colEnd - colStart) * 4);
+
+            static constexpr double SAMPLE_OFFSETS[3][2] =
+            {
+                {0.5, 0.0},
+                {0.0, 0.5},
+                {0.5, 0.5}
+            };
+
+            for (int py = rowStart; py < rowEnd; ++py)
+            {
+                if (cancelFlag && cancelFlag->load(std::memory_order_relaxed))
+                {
+                    break;
+                }
+
+                const double offsetY =
+                    yMin + yRange * (static_cast<double>(py) / height);
+
+                const int tileY = py / SA_TILE_SIZE;
+
+                pending.clear();
+                queue.clear();
+
+                for (int px = colStart; px < colEnd; ++px)
+                {
+                    const double offsetX =
+                        xMin + xRange * (static_cast<double>(px) / width);
+
+                    double dcReal = 0.0;
+                    double dcImag = 0.0;
+                    toDc(offsetX, offsetY, dcReal, dcImag);
+
+                    const int index = py * width + px;
+
+                    if (minibrotInterior.enabled && minibrotInterior.contains(dcReal, dcImag))
+                    {
+                        pixelBuffer[index] = PixelData{INTERIOR_SENTINEL, 0.0, 0.0};
+                        continue;
+                    }
+
+                    PerturbationTask task;
+                    task.dcReal = dcReal;
+                    task.dcImag = dcImag;
+                    task.skipIterations = skipGrid.at(px / SA_TILE_SIZE, tileY);
+                    // id = 4·(píxel pendiente) + (0 centro, 1-3 submuestra)
+                    task.id = static_cast<int>(pending.size()) * 4;
+                    queue.push_back(task);
+
+                    PendingPixel pixel;
+                    pixel.index = index;
+                    pending.push_back(pixel);
+                }
+
+                const auto finalizePixel = [&](PendingPixel& pixel)
+                {
+                    double smoothSum = computeSmoothIterations(pixel.center);
+
+                    if (pixel.center.iteration >= 4)
+                    {
+                        if (config.allowSupersampling)
+                        {
+                            for (double sample : pixel.samples)
+                            {
+                                smoothSum += sample;
+                            }
+
+                            smoothSum *= 0.25;
+                        }
+
+                        ++localInterestingCount;
+                        stats.minInterestingSmooth = std::min(stats.minInterestingSmooth, smoothSum);
+                        stats.maxInterestingSmooth = std::max(stats.maxInterestingSmooth, smoothSum);
+                    }
+
+                    pixelBuffer[pixel.index] = rotation.screenPixel(smoothSum, pixel.center);
+                };
+
+                size_t queueHead = 0;
+
+                const auto nextTask = [&](PerturbationTask& task) -> bool
+                {
+                    if (queueHead >= queue.size())
+                    {
+                        return false;
+                    }
+
+                    task = queue[queueHead++];
+                    task.allowFallback = fallbackBudget.load(std::memory_order_relaxed) > 0;
+                    return true;
+                };
+
+                const auto finishTask = [&](const PerturbationTask& task, const PerturbationResult& result)
+                {
+                    const EscapeResult escape = completePixel(result, task.dcReal, task.dcImag, task.skipIterations);
+                    PendingPixel& pixel = pending[static_cast<size_t>(task.id / 4)];
+                    const int sampleIndex = task.id % 4;
+
+                    if (sampleIndex == 0)
+                    {
+                        if (isInterior(escape, config.maxIterations))
+                        {
+                            pixelBuffer[pixel.index] = PixelData{INTERIOR_SENTINEL, 0.0, 0.0};
+                            return;
+                        }
+
+                        pixel.center = escape;
+
+                        if (escape.iteration >= 4 && config.allowSupersampling)
+                        {
+                            const int px = pixel.index - py * width;
+                            const double offsetX =
+                                xMin + xRange * (static_cast<double>(px) / width);
+
+                            for (int s = 0; s < 3; ++s)
+                            {
+                                PerturbationTask sample;
+                                toDc(
+                                    offsetX + dxStep * SAMPLE_OFFSETS[s][0], offsetY + dyStep * SAMPLE_OFFSETS[s][1],
+                                    sample.dcReal, sample.dcImag
+                                );
+                                sample.skipIterations = task.skipIterations;
+                                sample.id = task.id + s + 1;
+                                queue.push_back(sample);
+                            }
+
+                            pixel.samplesLeft = 3;
+                            return;
+                        }
+
+                        finalizePixel(pixel);
+                        return;
+                    }
+
+                    pixel.samples[sampleIndex - 1] = isInterior(escape, config.maxIterations)
+                        ? static_cast<double>(config.maxIterations)
+                        : computeSmoothIterations(escape);
+
+                    if (--pixel.samplesLeft == 0)
+                    {
+                        finalizePixel(pixel);
+                    }
+                };
+
+                iteratePerturbationAvx2(orbit, config.maxIterations, nextTask, finishTask);
+            }
+
+            stats.interestingCount += localInterestingCount;
+            return;
+        }
+#endif
 
         for (int py = rowStart; py < rowEnd; ++py)
         {

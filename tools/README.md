@@ -38,6 +38,8 @@ perf --compare antes despues
 
 `--save` guarda cada vista como PPM. `--compare` cuenta los píxeles distintos entre dos corridas. Una optimización que no debe cambiar el resultado tiene que dar 0 % en todas las vistas.
 
+Con `FRACTAL_SCALAR=1` en el entorno, el generador usa el camino de a un píxel en lugar del de 4 píxeles con AVX2. Sirve para comparar los dos con el mismo ejecutable (`set FRACTAL_SCALAR=1` en `cmd`). Lo respeta cualquier programa que use el generador, el protector incluido.
+
 **`zoom_render <prefijo> <tope_iteraciones> <exp> [exp ...]`** renderiza la vista EJS a 1366x768 a escala 10^-exp y la guarda en PNG con el tiempo que tardó. Por ejemplo, `zoom_render z 12000 10 13 15` sirve para mirar la calidad a distintas profundidades.
 
 **`reference_image <archivo.ppm> <ancho> <alto> <scale> <iteraciones>`** genera una imagen de referencia de la vista EJS con todos los píxeles calculados. La que se usó hasta ahora es `reference_image gt.ppm 2732 1536 6e-16 12000`.

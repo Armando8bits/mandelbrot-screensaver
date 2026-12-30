@@ -69,6 +69,23 @@ Then pick it under *Settings → Personalization → Lock screen → Screen save
 
 The `.scr` file is self-contained: the C++ runtime, GLFW, GLEW and the shaders are built into the executable. It can be copied as-is to another 64-bit Windows PC, without Visual Studio or the "Visual C++ Redistributable". All it needs is a graphics card with OpenGL 3.3 and its driver installed. If that's missing, it shows a message box at startup that says what to install.
 
+### Linux
+
+It also builds and runs on Linux (tested on Ubuntu 24.04 with GCC, on X11), but as a full-screen program: it doesn't plug into the desktop's screensaver. Dependencies on Ubuntu/Debian:
+
+```sh
+sudo apt install build-essential cmake ninja-build git pkg-config libgl-dev libegl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxkbcommon-dev libwayland-dev wayland-protocols
+```
+
+To build and run, in `c/`:
+
+```sh
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
+build/FractalScreensaver
+```
+
+It closes the same way as on Windows: any key, click or mouse movement. Without OpenGL 3.3, the warning is printed to the console.
+
 ## Contributing
 
 This is a personal hobby project, but the repository is public and any help is welcome — you don't need to be a fractal or C++ expert to contribute something useful. Some concrete ways to help:

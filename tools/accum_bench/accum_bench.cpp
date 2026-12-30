@@ -47,7 +47,10 @@ int main(int argc, char** argv)
         FILE* g = fopen(argv[8], "rb");
         if (!g || fscanf(g, "P6 %d %d 255", &gw, &gh) != 2) { printf("no pude leer %s\n", argv[8]); return 1; }
         fgetc(g);
-        gt.resize((size_t)gw * gh * 3); fread(gt.data(), 1, gt.size(), g); fclose(g);
+        gt.resize((size_t)gw * gh * 3);
+        const bool complete = fread(gt.data(), 1, gt.size(), g) == gt.size();
+        fclose(g);
+        if (!complete) { printf("%s está incompleto\n", argv[8]); return 1; }
     }
     const double gtScale = 6e-16;
     auto gtSample = [&](double wx, double wy, unsigned char* o)

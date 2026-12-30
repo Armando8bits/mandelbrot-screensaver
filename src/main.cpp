@@ -1083,8 +1083,9 @@ namespace
             MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND
         );
 #else
+        // Sin ventana de mensaje: logError ya lo escribió también en
+        // la consola, que en Linux es donde se ve.
         (void)previewMode;
-        std::cerr << text << "\n";
 #endif
     }
 
@@ -1093,9 +1094,14 @@ namespace
         std::string text =
             "No se pudo iniciar el protector de pantalla: " + step + ".\n\n"
             "Necesita una tarjeta de video compatible con OpenGL 3.3 o superior, "
-            "con su controlador instalado. Instale el controlador de video más "
-            "reciente desde la página del fabricante (NVIDIA, AMD o Intel) y "
-            "vuelva a intentarlo.";
+            "con su controlador instalado. "
+#ifdef _WIN32
+            "Instale el controlador de video más reciente desde la página del "
+            "fabricante (NVIDIA, AMD o Intel) y vuelva a intentarlo.";
+#else
+            "Instale los controladores de video de su distribución (Mesa) o los "
+            "del fabricante, y vuelva a intentarlo.";
+#endif
 
         if (!lastGlfwError.empty())
         {

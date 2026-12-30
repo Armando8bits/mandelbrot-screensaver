@@ -69,6 +69,23 @@ Después se elige en *Configuración → Personalización → Pantalla de bloque
 
 El archivo `.scr` funciona por sí solo: la biblioteca de C++, GLFW, GLEW y los shaders van dentro del ejecutable. Se puede copiar igual a otra PC con Windows de 64 bits, y no hace falta tener instalado Visual Studio ni el "Visual C++ Redistributable". Lo único que necesita es una tarjeta de video con OpenGL 3.3 y su controlador instalado. Si falta, al arrancar avisa con una ventana de mensaje que dice qué instalar.
 
+### Linux
+
+También compila y corre en Linux (probado en Ubuntu 24.04 con GCC, en X11), pero como programa a pantalla completa: no se integra como protector de pantalla del sistema. Dependencias en Ubuntu/Debian:
+
+```sh
+sudo apt install build-essential cmake ninja-build git pkg-config libgl-dev libegl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxkbcommon-dev libwayland-dev wayland-protocols
+```
+
+Para compilar y ejecutar, parado en `c/`:
+
+```sh
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
+build/FractalScreensaver
+```
+
+Se cierra igual que en Windows: con una tecla, un clic o al mover el mouse. Si no hay OpenGL 3.3, el aviso sale en la consola.
+
 ## Contribuciones
 
 Este es un proyecto personal hecho como hobby, pero el repositorio es público y toda ayuda es bienvenida — no hace falta ser experto en fractales ni en C++ para aportar algo útil. Algunas formas concretas de ayudar:

@@ -83,6 +83,8 @@ add_executable(
     FractalScreensaver
 
     src/main.cpp
+    src/settings.cpp
+    src/settings.hpp
 
     src/fractal/mandelbrot.cpp
     src/fractal/mandelbrot.hpp
@@ -130,6 +132,19 @@ target_link_libraries(
         OpenGL::GL
         Threads::Threads
 )
+
+if(WIN32)
+    # Registro (configuración) y controles de la ventana de
+    # configuración (ver src/settings.cpp).
+    target_link_libraries(FractalScreensaver PRIVATE advapi32 comctl32)
+endif()
+
+# Fuentes en UTF-8: los textos de la ventana de configuración son
+# cadenas anchas (L"...") con tildes, que MSVC sin esto leería en la
+# página de códigos del sistema.
+if(MSVC)
+    target_compile_options(FractalScreensaver PRIVATE /utf-8)
+endif()
 
 # ------------------------------------------------------------
 # Compilación de diagnóstico

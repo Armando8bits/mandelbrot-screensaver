@@ -10,6 +10,7 @@
 #endif
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
+#include <shellapi.h>
 #endif
 
 #include <algorithm>
@@ -35,6 +36,7 @@
 #include "errorlog.hpp"
 #include "fractal/mandelbrot.hpp"
 #include "renderer/renderer.hpp"
+#include "settings.hpp"
 
 namespace
 {
@@ -1059,6 +1061,28 @@ namespace
     // En la vista previa no se muestra la ventana: aparecería cada
     // vez que se abre el selector de protectores. Ahí solo queda en
     // el registro.
+#ifdef _WIN32
+    std::wstring widen(const std::string& utf8)
+    {
+        const int length = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+        std::wstring wide(static_cast<size_t>(std::max(length, 1)), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, wide.data(), length);
+        wide.resize(static_cast<size_t>(std::max(length - 1, 0)));
+        return wide;
+    }
+#endif
+
+    // Texto informativo (--ayuda): en Windows el programa no tiene
+    // consola, así que va en una ventana de mensaje.
+    void showInfo(const std::string& text)
+    {
+#ifdef _WIN32
+        MessageBoxW(nullptr, widen(text).c_str(), L"Fractal Screensaver", MB_OK | MB_ICONINFORMATION);
+#else
+        std::cout << text;
+#endif
+    }
+
     void showError(const std::string& text, bool previewMode)
     {
         logError("Error mostrado: " + text);
@@ -1068,15 +1092,6 @@ namespace
         {
             return;
         }
-
-        const auto widen = [](const std::string& utf8)
-        {
-            const int length = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
-            std::wstring wide(static_cast<size_t>(std::max(length, 1)), L'\0');
-            MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, wide.data(), length);
-            wide.resize(static_cast<size_t>(std::max(length - 1, 0)));
-            return wide;
-        };
 
         MessageBoxW(
             nullptr, widen(text).c_str(), L"Fractal Screensaver",
@@ -1112,9 +1127,44 @@ namespace
     }
 }
 
+namespace
+{
+    // Argumentos en UTF-8. En Windows, argv viene en la página de
+    // códigos del sistema (una "é" de --paleta Psicodélica no llega
+    // como UTF-8), así que se leen de la línea de comandos Unicode.
+    std::vector<std::string> utf8Arguments(int argc, char** argv)
+    {
+#ifdef _WIN32
+        int count = 0;
+        LPWSTR* wide = CommandLineToArgvW(GetCommandLineW(), &count);
+
+        if (wide != nullptr)
+        {
+            std::vector<std::string> args;
+
+            for (int i = 0; i < count; ++i)
+            {
+                const int length = WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, nullptr, 0, nullptr, nullptr);
+                std::string text(static_cast<size_t>(std::max(length, 1)), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, text.data(), length, nullptr, nullptr);
+                text.resize(static_cast<size_t>(std::max(length - 1, 0)));
+                args.push_back(std::move(text));
+            }
+
+            LocalFree(wide);
+            return args;
+        }
+#endif
+        return std::vector<std::string>(argv, argv + argc);
+    }
+}
+
 int main(int argc, char** argv)
 {
     logError("--- Arrancando FractalScreensaver ---");
+
+    const std::vector<std::string> args = utf8Arguments(argc, argv);
+    const int argCount = static_cast<int>(args.size());
 
     // --------------------------------------------------------
     // Argumentos al estilo de los screensavers de Windows:
@@ -1123,18 +1173,49 @@ int main(int argc, char** argv)
     //   /p <hwnd>   vista previa dentro del recuadro del selector
     //               de protectores; Windows pasa la ventana de ese
     //               recuadro como número, a veces como "/p:<hwnd>".
-    //   /c          diálogo de configuración: no hay opciones, así
-    //               que sale sin abrir nada.
+    //   /c          ventana de configuración (ver settings.cpp);
+    //               Windows pasa la ventana del selector como
+    //               dueña, como "/c:<hwnd>" (o sin número).
+    //   --paleta, --velocidad, --procesador <valor> (o =<valor>)
+    //               cambian esa opción solo en esta ejecución, por
+    //               encima de lo guardado (ver applySettingOption).
+    //   --ayuda     lista las opciones y sus valores.
     // --------------------------------------------------------
 
 #ifdef _WIN32
     HWND previewParent = nullptr;
 #endif
     bool previewMode = false;
+    std::vector<std::pair<std::string, std::string>> settingOverrides;
 
-    for (int i = 1; i < argc; ++i)
+    for (int i = 1; i < argCount; ++i)
     {
-        const std::string arg = argv[i];
+        const std::string& arg = args[i];
+
+        if (arg == "--ayuda" || arg == "--help" || arg == "-h" || arg == "/?")
+        {
+            showInfo(settingsHelpText());
+            return 0;
+        }
+
+        if (arg.size() > 2 && arg[0] == '-' && arg[1] == '-')
+        {
+            const size_t equals = arg.find('=');
+            std::string name = arg.substr(2, equals == std::string::npos ? std::string::npos : equals - 2);
+            std::string value;
+
+            if (equals != std::string::npos)
+            {
+                value = arg.substr(equals + 1);
+            }
+            else if (i + 1 < argCount)
+            {
+                value = args[++i];
+            }
+
+            settingOverrides.emplace_back(std::move(name), std::move(value));
+            continue;
+        }
 
         if (arg.size() < 2 || (arg[0] != '/' && arg[0] != '-'))
         {
@@ -1145,6 +1226,33 @@ int main(int argc, char** argv)
 
         if (option == 'c')
         {
+#ifdef _WIN32
+            HWND owner = nullptr;
+
+            if (arg.size() > 3 && arg[2] == ':')
+            {
+                owner = reinterpret_cast<HWND>(
+                    static_cast<uintptr_t>(std::strtoull(arg.c_str() + 3, nullptr, 10))
+                );
+            }
+            else if (i + 1 < argCount && !args[i + 1].empty() && std::isdigit(static_cast<unsigned char>(args[i + 1][0])))
+            {
+                owner = reinterpret_cast<HWND>(
+                    static_cast<uintptr_t>(std::strtoull(args[i + 1].c_str(), nullptr, 10))
+                );
+            }
+            // Sin número (por ejemplo "Configurar" en el menú del
+            // archivo .scr) queda sin dueña. La documentación vieja
+            // de Windows sugiere usar la ventana activa, pero esa
+            // puede ser de cualquier otro programa, y la ventana de
+            // configuración deshabilita a su dueña mientras está
+            // abierta.
+
+            runSettingsDialog(owner);
+#else
+            // Sin ventana: la configuración es un archivo de texto.
+            std::cout << prepareSettingsFile();
+#endif
             return 0;
         }
 
@@ -1156,9 +1264,9 @@ int main(int argc, char** argv)
             {
                 handleText = arg.substr(3);
             }
-            else if (i + 1 < argc)
+            else if (i + 1 < argCount)
             {
-                handleText = argv[++i];
+                handleText = args[++i];
             }
 
 #ifdef _WIN32
@@ -1183,6 +1291,32 @@ int main(int argc, char** argv)
     {
         logError("Modo vista previa.");
     }
+
+    // Opciones guardadas (ventana de configuración en Windows,
+    // archivo en Linux), con las de la línea de comandos encima.
+    ScreensaverSettings settings = loadSettings();
+
+    for (const auto& [name, value] : settingOverrides)
+    {
+        std::string error;
+
+        if (!applySettingOption(settings, name, value, error))
+        {
+            showError("Opción --" + name + ": " + error + ".\n\nFractalScreensaver --ayuda lista las opciones.", previewMode);
+            return 2;
+        }
+    }
+
+    const int paletteIndex = choosePalette(settings, !previewMode);
+    const double zoomSpeedSetting = zoomSpeedFactor(settings);
+    const unsigned int computeThreads = previewMode ? PREVIEW_MAX_THREADS : threadLimit(settings);
+
+    logError(
+        "Configuración: paleta " + std::to_string(paletteIndex)
+        + (settings.randomPalette ? " (aleatoria)" : "")
+        + ", velocidad " + std::to_string(settings.zoomSpeed)
+        + ", procesador " + std::to_string(settings.cpuUsage)
+    );
 
     // --------------------------------------------------------
     // Inicializar GLFW
@@ -1481,7 +1615,7 @@ int main(int argc, char** argv)
     // resultado async.
     // --------------------------------------------------------
 
-    const MandelbrotConfig initialConfig
+    MandelbrotConfig initialConfig
     {
         framebufferWidth,
         framebufferHeight,
@@ -1491,6 +1625,8 @@ int main(int argc, char** argv)
         BASE_ITERATIONS,
         true
     };
+    initialConfig.maxThreads = computeThreads;
+    initialConfig.palette = paletteIndex;
 
     const MandelbrotResult initialResult = generateMandelbrot(initialConfig);
     renderer.updateTexture(framebufferWidth, framebufferHeight, initialResult.pixels);
@@ -1663,7 +1799,7 @@ int main(int argc, char** argv)
         deepZoomSpeed += (deepZoomSpeedTarget - deepZoomSpeed)
             * (1.0 - std::pow(1.0 - DEEP_ZOOM_SPEED_RAMP_PER_SECOND, dt));
 
-        scale *= std::pow(ZOOM_SPEED_PER_SECOND, dt * zoomBoost * zoomThrottle * deepZoomSpeed);
+        scale *= std::pow(ZOOM_SPEED_PER_SECOND, dt * zoomBoost * zoomThrottle * deepZoomSpeed * zoomSpeedSetting);
 
         const double targetMinScale =
             TARGETS[visitOrder[visitPosition]]
@@ -2036,8 +2172,10 @@ int main(int argc, char** argv)
             waypointTargetX,
             waypointTargetY,
 
-            previewMode ? PREVIEW_MAX_THREADS : 0u
+            computeThreads
         };
+
+        config.palette = paletteIndex;
 
         // Atajo de interior para la minicopia del eslabón (ver
         // MandelbrotConfig::hasMinibrot); generateMandelbrot decide

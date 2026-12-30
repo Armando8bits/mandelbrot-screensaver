@@ -75,6 +75,10 @@ struct MandelbrotConfig
     int minibrotPeriod = 0;
     double minibrotSizeReal = 0.0;
     double minibrotSizeImag = 0.0;
+
+    // Paleta de color (índice de paletteStops en palette.hpp; la
+    // elige el usuario en la ventana de configuración del protector).
+    int palette = 0;
 };
 
 struct MandelbrotResult

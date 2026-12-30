@@ -55,7 +55,15 @@ build\FractalScreensaver.exe /s
 
 It opens full screen on the primary monitor and closes on any key press, mouse click or mouse movement.
 
-`/s` is the argument Windows uses to launch screensavers; the program also starts without it. Windows also uses `/p <window>` to draw the preview inside the selector's sample box: there the mouse doesn't close it and it uses only 2 compute threads. It exits on its own when the dialog closes or another screensaver is picked. With `/c` (settings) it exits immediately, since it has no options.
+`/s` is the argument Windows uses to launch screensavers; the program also starts without it. Windows also uses `/p <window>` to draw the preview inside the selector's sample box: there the mouse doesn't close it and it uses only 2 compute threads. It exits on its own when the dialog closes or another screensaver is picked. `/c` opens the settings (see below).
+
+The settings can also be changed for a single run, on top of what's saved, on both systems:
+
+```bat
+build\FractalScreensaver.exe --paleta psicodelica --velocidad rapida --procesador mitad
+```
+
+`--paleta` (palette) takes the Spanish name of any of the 13 (case and accents don't matter: `deep-ocean`, `aurora`, `sunset`, `ember`, `bosque`, `neon`, `oro`, `plata`, `rosa`, `boreal`, `vino`, `clasico`, `psicodelica`), its number from 1 to 13, or `aleatoria` (random); `--velocidad` (speed) takes `lenta`, `normal` or `rapida`; `--procesador` (cores) takes `todos` (all) or `mitad` (half). `--ayuda` (or `--help`) shows the list. An option it doesn't understand is reported and the program doesn't start.
 
 ### Installing it as a screensaver
 
@@ -66,6 +74,8 @@ copy build\FractalScreensaver.exe %SystemRoot%\System32\FractalScreensaver.scr
 ```
 
 Then pick it under *Settings → Personalization → Lock screen → Screen saver*, where the sample box already shows it running.
+
+The **Settings** button in that same dialog opens the screensaver's options: the color palette (13 to choose from: Deep Ocean, Aurora, Sunset, Ember, Forest, Neon, Gold, Silver, Rose, Boreal, Wine, Classic and Psychedelic, with a sample of each; or **Random**, which picks a different one from last time on every start), the zoom speed (slow, normal or fast) and how many cores it uses (all of them, or half so the computer runs cooler). They're saved in the user's registry (`HKEY_CURRENT_USER\Software\FractalScreensaver`) and apply the next time it starts, without rebuilding. It also opens with `build\FractalScreensaver.exe /c`.
 
 The `.scr` file is self-contained: the C++ runtime, GLFW, GLEW and the shaders are built into the executable. It can be copied as-is to another 64-bit Windows PC, without Visual Studio or the "Visual C++ Redistributable". All it needs is a graphics card with OpenGL 3.3 and its driver installed. If that's missing, it shows a message box at startup that says what to install.
 
@@ -85,6 +95,16 @@ build/FractalScreensaver
 ```
 
 It closes the same way as on Windows: any key, click or mouse movement. Without OpenGL 3.3, the warning is printed to the console.
+
+There's no settings window on Linux: the same options go in the file `~/.config/fractal-screensaver.conf` (or under `$XDG_CONFIG_HOME`), one per line, with the same values as on the command line:
+
+```ini
+paleta = psicodelica
+velocidad = normal
+procesador = todos
+```
+
+`build/FractalScreensaver /c` creates it with the defaults and a note on each option if it doesn't exist yet; if it does, it says where it is. With `paleta = aleatoria`, the last palette used is written to `~/.local/state/fractal-screensaver-ultima-paleta` so it isn't repeated.
 
 ## Contributing
 

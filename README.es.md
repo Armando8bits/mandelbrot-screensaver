@@ -55,7 +55,15 @@ build\FractalScreensaver.exe /s
 
 Abre en pantalla completa en el monitor principal. Se cierra al tocar una tecla, hacer clic o mover el mouse.
 
-`/s` es el argumento con el que Windows lanza los protectores de pantalla; el programa también arranca sin él. Windows usa además `/p <ventana>` para dibujar la vista previa dentro del recuadro del selector: ahí el mouse no lo cierra y usa solo 2 hilos de cálculo. Termina solo cuando se cierra el diálogo o se elige otro protector. Con `/c` (configuración) sale enseguida, porque no tiene opciones.
+`/s` es el argumento con el que Windows lanza los protectores de pantalla; el programa también arranca sin él. Windows usa además `/p <ventana>` para dibujar la vista previa dentro del recuadro del selector: ahí el mouse no lo cierra y usa solo 2 hilos de cálculo. Termina solo cuando se cierra el diálogo o se elige otro protector. Con `/c` abre la configuración (ver más abajo).
+
+Las opciones de la configuración también se pueden cambiar para una sola ejecución, por encima de lo guardado, y en los dos sistemas:
+
+```bat
+build\FractalScreensaver.exe --paleta psicodelica --velocidad rapida --procesador mitad
+```
+
+`--paleta` acepta el nombre de cualquiera de las 13 (sin importar mayúsculas ni tildes), su número del 1 al 13, o `aleatoria`; `--velocidad`, `lenta`, `normal` o `rapida`; `--procesador`, `todos` o `mitad`. `--ayuda` muestra la lista. Una opción que no entiende se avisa y el programa no arranca.
 
 ### Instalarlo como protector de pantalla
 
@@ -66,6 +74,8 @@ copy build\FractalScreensaver.exe %SystemRoot%\System32\FractalScreensaver.scr
 ```
 
 Después se elige en *Configuración → Personalización → Pantalla de bloqueo → Protector de pantalla*, donde el recuadro de muestra ya lo va mostrando.
+
+El botón **Configuración** de ese mismo diálogo abre las opciones del protector: la paleta de colores (13 para elegir: Deep Ocean, Aurora, Sunset, Ember, Bosque, Neón, Oro, Plata, Rosa, Boreal, Vino, Clásico y Psicodélica, con una muestra de cada una; o **Aleatoria**, que elige una distinta de la anterior en cada arranque), la velocidad del zoom (lenta, normal o rápida) y cuántos núcleos usa (todos, o la mitad para que el equipo se caliente menos). Se guardan en el registro del usuario (`HKEY_CURRENT_USER\Software\FractalScreensaver`) y se aplican la próxima vez que arranca, sin recompilar. También se abre con `build\FractalScreensaver.exe /c`.
 
 El archivo `.scr` funciona por sí solo: la biblioteca de C++, GLFW, GLEW y los shaders van dentro del ejecutable. Se puede copiar igual a otra PC con Windows de 64 bits, y no hace falta tener instalado Visual Studio ni el "Visual C++ Redistributable". Lo único que necesita es una tarjeta de video con OpenGL 3.3 y su controlador instalado. Si falta, al arrancar avisa con una ventana de mensaje que dice qué instalar.
 
@@ -85,6 +95,16 @@ build/FractalScreensaver
 ```
 
 Se cierra igual que en Windows: con una tecla, un clic o al mover el mouse. Si no hay OpenGL 3.3, el aviso sale en la consola.
+
+En Linux no hay ventana de configuración: las mismas opciones van en el archivo `~/.config/fractal-screensaver.conf` (o en `$XDG_CONFIG_HOME`), una por línea, con los mismos valores que en la línea de comandos:
+
+```ini
+paleta = psicodelica
+velocidad = normal
+procesador = todos
+```
+
+`build/FractalScreensaver /c` lo crea con los valores por defecto y una explicación de cada opción si todavía no existe; si ya existe, dice dónde está. Con `paleta = aleatoria`, la última paleta usada se anota en `~/.local/state/fractal-screensaver-ultima-paleta` para no repetirla.
 
 ## Contribuciones
 

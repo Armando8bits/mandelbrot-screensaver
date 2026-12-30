@@ -3249,6 +3249,7 @@ namespace
         int height,
         double minInteresting,
         double maxInteresting,
+        int paletteIndex,
         std::vector<uint8_t>& pixels
     )
     {
@@ -3269,7 +3270,7 @@ namespace
 
             const double brightness = resolveBrightness(data.smoothIterations);
             const double phase = resolveHuePhase(data.smoothIterations, minInteresting, maxInteresting);
-            const PaletteColor color = resolveColorFromPhase(phase, brightness);
+            const PaletteColor color = resolveColorFromPhase(phase, brightness, paletteIndex);
 
             // Sombreado pseudo-3D: combina el vector normal (ver
             // computeLightingNormal y blurNormal más arriba) con la
@@ -3804,7 +3805,7 @@ MandelbrotResult generateMandelbrot(
 
     updateColorRange(config.scale, rawMinInteresting, rawMaxInteresting, minInteresting, maxInteresting);
 
-    colorizeBuffer(pixelBuffer, config.width, config.height, minInteresting, maxInteresting, pixels);
+    colorizeBuffer(pixelBuffer, config.width, config.height, minInteresting, maxInteresting, config.palette, pixels);
 
     const double totalPixels =
         static_cast<double>(config.width) * config.height;

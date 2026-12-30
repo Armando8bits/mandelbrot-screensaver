@@ -37,6 +37,14 @@ Without `-DCMAKE_BUILD_TYPE=Release` the program is built without optimizations 
 
 For diagnostics, a build with `-DCMAKE_BUILD_TYPE=Debug` (in a separate folder, e.g. `-B build-debug`) shows the magnification and the center coordinates in the bottom-left corner. The Release build doesn't show them.
 
+### Tests and tools
+
+The generator tests and the measuring tools (per-view timing, accumulation bench, monitor capture; see [`tools/README.md`](tools/README.md), in Spanish) are built separately, with two CMake options:
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat" && cmake -B build-tools -G Ninja -DCMAKE_BUILD_TYPE=Release -DFRACTAL_BUILD_TESTS=ON -DFRACTAL_BUILD_TOOLS=ON && cmake --build build-tools && ctest --test-dir build-tools --output-on-failure
+```
+
 ## Running
 
 From `cmd`, in `c/`:

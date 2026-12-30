@@ -109,3 +109,45 @@ target_link_libraries(
         OpenGL::GL
         Threads::Threads
 )
+
+# ------------------------------------------------------------
+# Compilación de diagnóstico
+#
+# Con -DFRACTAL_DIAG=ON el protector escribe cada 60 cuadros una
+# línea DIAG en fractal_screensaver_error.log (profundidad,
+# resolución relativa, iteraciones, peor cuadro) y acepta la
+# variable de entorno FRACTAL_DIAG_ORDER para fijar el orden de
+# visita. Sirve para comparar dos versiones en el monitor
+# (tools/scripts/run_ab.ps1). Apagada por defecto.
+# ------------------------------------------------------------
+
+option(FRACTAL_DIAG "Registro DIAG y orden de visita fijo" OFF)
+
+if(FRACTAL_DIAG)
+    target_compile_definitions(FractalScreensaver PRIVATE FRACTAL_DIAG)
+endif()
+
+# ------------------------------------------------------------
+# Pruebas y herramientas
+#
+# Apagadas por defecto: la compilación normal solo produce el
+# protector. fractal_core es el generador solo, sin ventana.
+# ------------------------------------------------------------
+
+option(FRACTAL_BUILD_TESTS "Compilar las pruebas (ctest)" OFF)
+option(FRACTAL_BUILD_TOOLS "Compilar las herramientas de tools/" OFF)
+
+if(FRACTAL_BUILD_TESTS OR FRACTAL_BUILD_TOOLS)
+    add_library(fractal_core STATIC src/fractal/mandelbrot.cpp)
+    target_include_directories(fractal_core PUBLIC src)
+    target_link_libraries(fractal_core PUBLIC Threads::Threads)
+endif()
+
+if(FRACTAL_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+
+if(FRACTAL_BUILD_TOOLS)
+    add_subdirectory(tools)
+endif()

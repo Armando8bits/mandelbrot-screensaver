@@ -1315,6 +1315,29 @@ int main(int argc, char** argv)
 
     size_t visitPosition = 0;
 
+#ifdef FRACTAL_DIAG
+    // Compilación de diagnóstico (opción FRACTAL_DIAG de CMake): la
+    // variable de entorno FRACTAL_DIAG_ORDER fija los primeros
+    // objetivos del orden de visita (índices de TARGETS, un dígito
+    // cada uno, p. ej. "31"), para comparar dos versiones recorriendo
+    // el mismo camino.
+    if (const char* forced = std::getenv("FRACTAL_DIAG_ORDER"))
+    {
+        std::vector<size_t> first;
+        for (const char* p = forced; *p; ++p)
+        {
+            if (*p >= '0' && *p <= '9') first.push_back(static_cast<size_t>(*p - '0'));
+        }
+        std::vector<size_t> rest;
+        for (size_t v : visitOrder)
+        {
+            if (std::find(first.begin(), first.end(), v) == first.end()) rest.push_back(v);
+        }
+        first.insert(first.end(), rest.begin(), rest.end());
+        visitOrder = first;
+    }
+#endif
+
     // Pasa al objetivo siguiente del orden de visita (rebarajando al
     // terminar una vuelta) sin repetir el actual: Seahorse y EJS
     // tienen varias entradas cada uno, y con el zoom continuo entre
@@ -2174,6 +2197,33 @@ int main(int argc, char** argv)
         // Para que zoomThrottle (ver MIN_ZOOM_THROTTLE) lo use en la
         // próxima vuelta del bucle, antes de actualizar scale.
         lastZoomFactor = zoomFactor;
+
+#ifdef FRACTAL_DIAG
+        // Compilación de diagnóstico: cada 60 cuadros, una línea DIAG
+        // en el registro con el estado del zoom (profundidad, resolución
+        // relativa, iteraciones, peor cuadro), para comparar versiones.
+        {
+            static int diagFrame = 0;
+            static double diagMaxDt = 0.0;
+            static double diagMaxCompute = 0.0;
+            diagMaxDt = std::max(diagMaxDt, dt);
+            diagMaxCompute = std::max(diagMaxCompute, frame.computeSeconds);
+
+            if (++diagFrame % 60 == 0)
+            {
+                char diagBuf[320];
+                std::snprintf(diagBuf, sizeof(diagBuf),
+                    "DIAG t=%.2f obj=%zu scale=%.3e log10Z=%.2f zf=%.2f rs=%.2f it=%d piso=%d techo=%.0f boring=%.2f maxDt=%.3f acerc=%d gen=%d giro=%.1f fundido=%d cuadroMax=%.3f",
+                    now, visitOrder[visitPosition], scale, std::log10(START_SCALE / scale) + accumulatedLog10Zoom,
+                    zoomFactor, renderScale, maxIterations, iterationFloor, iterationCeiling, boringSeconds,
+                    diagMaxDt, minibrotApproachActive ? 1 : 0, frameGeneration,
+                    viewRotation * 57.29577951308232, transitionActive ? 1 : 0, diagMaxCompute);
+                logError(diagBuf);
+                diagMaxDt = 0.0;
+                diagMaxCompute = 0.0;
+            }
+        }
+#endif
 
         // HUD de diagnóstico (ver Renderer::drawOverlay): la
         // magnificación real (START_SCALE/scale, no acotada por
